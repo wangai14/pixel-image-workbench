@@ -1,0 +1,13 @@
+node_modules/
+data/
+.env
+*.log
+logs/
+reference/PixelForge_v4.4.7.original.html
+public/pixelforge.html
+public/pixelforge.js
+public/pf-actions.js
+public/app.js
+public/app.css
+public/index.html
+.DS_Store
