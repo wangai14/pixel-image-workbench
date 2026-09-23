@@ -70,6 +70,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install-panel-task.p
 
 `Dockerfile` 是单实例部署起点，容器目录 `/app/data` 必须挂载持久卷。当前是单团队、单进程部署，不支持多实例共享同一个 SQLite 数据目录。
 
+没有域名、直接用公网 IP 加端口时，可以让应用监听 `0.0.0.0:4187` 再用 frp 之类的隧道把端口转出去；完整步骤（systemd 服务、隧道配置、日志轮转、迁移自检）见 `docs/deploy-linux.md`。迁移后的自检脚本：`node scripts/check-data.mjs` 检查账号、素材、任务数量与 API 密钥能否解开，`node scripts/check-nodes.mjs` 逐个节点请求 `/v1/models`。
+
 ## 开发
 
 ``powershell
