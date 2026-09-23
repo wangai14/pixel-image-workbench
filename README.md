@@ -12,6 +12,7 @@
 
 - `server.mjs`、`lib/`：后端服务、接口适配、节点分配与存储
 - `scripts/build-pixelforge.mjs`：读取你本地的原版 HTML，生成接入后端后的页面
+- `scripts/install-panel-task.ps1`、`run-panel-hidden.vbs`、`run-panel.cmd`：用 Windows 计划任务托管后台服务
 - `tests/`：不调用真实 API 的自动化检查
 - `docs/build-manifest.json`：构建来源校验记录
 
@@ -34,6 +35,18 @@ npm start
 5. 在设置里填写你自己的生图 API 地址、模型与密钥。
 
 项目不含任何现成 API 密钥或额度。首次启动会在 `data/` 生成数据库、图片目录和主密钥文件，这个目录不要对外公开。
+
+### 常驻后台运行（Windows）
+
+双击 `启动 PixelForge.cmd` 时，服务是那个命令行窗口的子进程，关掉窗口服务就结束。长期使用请用计划任务托管：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install-panel-task.ps1
+```
+
+任务名为 `PixelForge Panel`，执行链路是 `wscript.exe → scripts\run-panel.cmd → node server.mjs`，窗口隐藏，进程属于 Windows 任务计划程序服务，关掉终端或结束对话都不会停止面板。用户登录时启动，之后每 2 分钟做一次保活检查（4187 已在监听时直接退出），包装脚本回传的退出码非 0 时 1 分钟后自动重启，日志写入 `logs/`。取消常驻用 `Unregister-ScheduledTask -TaskName 'PixelForge Panel' -Confirm:$false`。
+
+`run-panel-hidden.vbs` 与 `run-panel.cmd` 的注释保持纯 ASCII：wscript 按 ANSI 解析脚本、cmd 按本地代码页解析批处理，中文注释会让它们解析失败或输出乱码。
 
 ## 主要功能
 
