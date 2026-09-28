@@ -72,6 +72,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install-panel-task.p
 
 没有域名、直接用公网 IP 加端口时，可以让应用监听 `0.0.0.0:4187` 再用 frp 之类的隧道把端口转出去；完整步骤（systemd 服务、隧道配置、日志轮转、迁移自检）见 `docs/deploy-linux.md`。迁移后的自检脚本：`node scripts/check-data.mjs` 检查账号、素材、任务数量与 API 密钥能否解开，`node scripts/check-nodes.mjs` 逐个节点请求 `/v1/models`。
 
+在纯 HTTP 部署下，`window.crypto.randomUUID` 不是 secure-context API，会导致任务提交瞬间抛出 `crypto.randomUUID is not a function`。`scripts/build-pixelforge.mjs` 现在会在 HTTP 部署下自动把前端请求键生成替换为 `pfRandomKey()`（基于 `crypto.getRandomValues`，在 HTTP 下也可用），详情见 `docs/patch-http-secure-context.md`。
+
 ## 开发
 
 ``powershell

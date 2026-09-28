@@ -160,5 +160,17 @@ new Script(core,{filename:'pixelforge.js'});
 writeFileSync(path.join(root,'public/pixelforge.js'),core);
 writeFileSync(path.join(root,'public/pixelforge.html'),html);
 writeFileSync(path.join(root,'public/pf-actions.js'),'const pfActionTable={\n'+[...actions].map(name=>JSON.stringify(name)+':(...args)=>'+name+'(...args)').join(',\n')+'\n};\n');
+  // HTTP-only deployments cannot use window.crypto.randomUUID; substitute pfRandomKey at build time.
+  try {
+    const envFile = readFileSync(path.join(root, '.env'), 'utf8');
+    const isHttps = /(^|\n)PUBLIC_ORIGIN\s*=\s*https:/i.test(envFile) || /(^|\n)COOKIE_SECURE\s*=\s*1/i.test(envFile);
+    if (!isHttps) {
+      const pfRandomKey = "function pfRandomKey(){var b=new Uint8Array(16);(window.crypto||window.msCrypto).getRandomValues(b);var h=Array.prototype.map.call(b,function(x){return ('0'+x.toString(16)).slice(-2);}).join('');return h.slice(0,8)+'-'+h.slice(8,12)+'-'+h.slice(12,16)+'-'+h.slice(16,20)+'-'+h.slice(20,32);}";
+      team = team.replace(/requestKey:crypto\.randomUUID\(\)/g, 'requestKey:pfRandomKey()');
+      if (!team.includes('function pfRandomKey')) {
+        team = pfRandomKey + '\n' + team;
+      }
+    }
+  } catch {}
 writeFileSync(path.join(root,'reference/build-manifest.json'),JSON.stringify({source:'PixelForge_v4.4.7.original.html',sha256:createHash('sha256').update(original).digest('hex'),preserved:'Original layout, styles, canvas editors, presets, file workflows and preview panels',inlineHandlersConverted:handlers.length},null,2));
 console.log('Built original PixelForge UI with team integration; '+handlers.length+' event attributes adapted.');
