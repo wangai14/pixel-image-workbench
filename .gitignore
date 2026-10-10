@@ -3,9 +3,11 @@ data/
 .env
 *.log
 logs/
+backups/
 reference/PixelForge_v4.4.7.original.html
 public/pixelforge.html
 public/pixelforge.js
+public/pixelforge.css
 public/pf-actions.js
 public/app.js
 public/app.css

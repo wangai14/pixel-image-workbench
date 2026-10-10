@@ -36,6 +36,97 @@ async function page({preview=true,admin=false,defaultModel='my-image-model',imag
   return {dom,w,errors,requests,run:code=>new Script(code).runInContext(dom.getInternalVMContext())};
 }
 
+uiTest('the actual optimize button opens the comparison after a successful API response',async()=>{
+  const p=await page({preview:false,admin:true});
+  try{
+    p.run("pfTeamState.textModel='text-model'");const doc=p.w.document;doc.getElementById('prompt').value='保留商品，纯白背景';
+    p.w.fetch=async()=>({ok:true,json:async()=>({prompt:'以参考图为准保留商品外观，背景为纯白。'})});
+    doc.getElementById('pfPromptOptimizeBtn').click();await tick();
+    assert.equal(doc.getElementById('pfOptimizedPrompt')?.value,'以参考图为准保留商品外观，背景为纯白。');
+    assert.deepEqual(p.errors,[]);
+  }finally{p.dom.window.close();}
+});
+
+uiTest('failed optimization remains visible below the button after a real click',async()=>{
+  const p=await page({preview:false,admin:true});
+  try{
+    p.run("pfTeamState.textModel='text-model'");const doc=p.w.document;doc.getElementById('prompt').value='原始商品需求';
+    p.w.fetch=async()=>({ok:false,status:502,json:async()=>({error:'提示词优化失败：文字接口繁忙或额度已用尽（HTTP 429），请稍后重试'})});
+    doc.getElementById('pfPromptOptimizeBtn').click();await tick();
+    const status=doc.getElementById('pfPromptStatus');
+    assert.ok(status,'the error needs a persistent place beside the optimize control');
+    assert.equal(status.hidden,false);assert.match(status.textContent,/429/);assert.equal(status.dataset.tone,'error');
+    assert.equal(doc.getElementById('prompt').value,'原始商品需求');assert.equal(doc.getElementById('pfPromptOptimizeBtn').disabled,false);assert.deepEqual(p.errors,[]);
+  }finally{p.dom.window.close();}
+});
+
+uiTest('a pending optimize click shows persistent progress and can stop waiting without losing the source',async()=>{
+  const p=await page({preview:false,admin:true});
+  try{
+    p.run("pfTeamState.textModel='text-model'");const doc=p.w.document;doc.getElementById('prompt').value='原始需求';
+    p.w.fetch=async(url,options)=>new Promise((resolve,reject)=>options.signal.addEventListener('abort',()=>reject(new DOMException('Stopped','AbortError')),{once:true}));
+    doc.getElementById('pfPromptOptimizeBtn').click();await tick();
+    assert.match(doc.getElementById('pfPromptStatus')?.textContent||'',/正在/);
+    const cancel=doc.getElementById('pfPromptCancelBtn');assert.ok(cancel);assert.equal(cancel.hidden,false);cancel.click();await tick();
+    assert.match(doc.getElementById('pfPromptStatus').textContent,/停止等待/);assert.equal(cancel.hidden,true);
+    assert.equal(doc.getElementById('pfPromptOptimizeBtn').disabled,false);assert.equal(doc.getElementById('prompt').value,'原始需求');assert.deepEqual(p.errors,[]);
+  }finally{p.dom.window.close();}
+});
+
+uiTest('optimizer timeout releases the button and preserves the source instead of waiting forever',async()=>{
+  const p=await page({preview:false,admin:true});
+  try{
+    p.run("pfTeamState.textModel='text-model';pfTeamState.textTimeout=90");const doc=p.w.document;doc.getElementById('prompt').value='原始需求';
+    const realTimer=p.w.setTimeout.bind(p.w);let expire;
+    p.w.setTimeout=(fn,ms)=>{if(ms===105000){expire=fn;return realTimer(()=>{},ms);}return realTimer(fn,ms);};
+    p.w.fetch=async(url,options)=>new Promise((resolve,reject)=>options.signal.addEventListener('abort',()=>reject(new DOMException('Timed out','AbortError')),{once:true}));
+    doc.getElementById('pfPromptOptimizeBtn').click();assert.ok(expire);expire();await tick();
+    assert.match(doc.getElementById('pfPromptStatus').textContent,/超时/);assert.equal(doc.getElementById('pfPromptStatus').dataset.tone,'error');
+    assert.equal(doc.getElementById('pfPromptOptimizeBtn').disabled,false);assert.equal(doc.getElementById('prompt').value,'原始需求');assert.deepEqual(p.errors,[]);
+  }finally{p.dom.window.close();}
+});
+
+uiTest('prompt optimization previews safely, adopts explicitly and can undo without overwriting later edits',async()=>{
+  const p=await page({preview:false,admin:true,defaultModel:'gemini-3.1-flash-image'});
+  try{
+    const doc=p.w.document,source='保留商品原样，背景纯白。',result='以参考图为准保留商品，仅将背景改为纯白。';let payload;
+    p.run("pfTeamState.textModel='text-model';currentMode='i2i';referenceImages=['data:image/png;base64,AAAA'];currentResolution='2K'");
+    doc.getElementById('ratio').value='4:5';doc.getElementById('prompt').value=source;
+    p.w.fetch=async(url,options)=>{payload=JSON.parse(options.body);return {ok:true,json:async()=>({prompt:result})};};
+    await p.w.pfOptimizePrompt();
+    assert.equal(doc.getElementById('prompt').value,source);assert.equal(doc.getElementById('pfOptimizedPrompt').value,result);
+    assert.deepEqual(payload.context,{imageModel:'gemini-3.1-flash-image',mode:'i2i',referenceCount:1,aspectRatio:'4:5',resolution:'2K'});
+    doc.querySelector('[data-team-action="prompt-apply"]').click();
+    assert.equal(doc.getElementById('prompt').value,result);assert.equal(doc.getElementById('pfPromptUndoBtn').hidden,false);
+    doc.getElementById('prompt').value='我后来改的文字';doc.getElementById('prompt').dispatchEvent(new p.w.Event('input',{bubbles:true}));
+    assert.equal(doc.getElementById('pfPromptUndoBtn').disabled,true);p.w.pfUndoPrompt();assert.equal(doc.getElementById('prompt').value,'我后来改的文字');
+    doc.getElementById('prompt').value=result;doc.getElementById('prompt').dispatchEvent(new p.w.Event('input',{bubbles:true}));doc.getElementById('pfPromptUndoBtn').click();
+    assert.equal(doc.getElementById('prompt').value,source);assert.equal(doc.getElementById('pfPromptUndoBtn').hidden,true);
+    const unsafe='</textarea><img src=x onerror="alert(1)">';doc.getElementById('prompt').value=unsafe;
+    p.w.fetch=async()=>({ok:true,json:async()=>({prompt:unsafe})});await p.w.pfOptimizePrompt();
+    assert.equal(doc.getElementById('pfOptimizedPrompt').value,unsafe);assert.equal(doc.getElementById('pfTeamBody').querySelector('img'),null);
+    doc.querySelector('#pfTeamBody [data-team-action="close"]').click();assert.equal(doc.getElementById('prompt').value,unsafe);
+    assert.deepEqual(p.errors,[]);
+  }finally{p.dom.window.close();}
+});
+
+uiTest('prompt results do not overwrite changed source or model settings during and after optimization',async()=>{
+  const p=await page({preview:false,admin:true});
+  try{
+    const doc=p.w.document,input=doc.getElementById('prompt');p.run("pfTeamState.textModel='text-model'");
+    for(const change of [()=>{input.value='新原文';},()=>{doc.getElementById('ratio').value='16:9';}]){
+      input.value='商品白底主图';doc.getElementById('ratio').value='auto';let resolve;
+      p.w.fetch=()=>new Promise(r=>{resolve=r;});
+      const pending=p.w.pfOptimizePrompt();assert.equal(doc.getElementById('pfPromptOptimizeBtn').disabled,true);change();
+      resolve({ok:true,json:async()=>({prompt:'保留商品，纯白背景。'})});await pending;
+      assert.equal(doc.getElementById('pfOptimizedPrompt'),null);assert.notEqual(input.value,'保留商品，纯白背景。');assert.equal(doc.getElementById('pfPromptOptimizeBtn').disabled,false);
+    }
+    input.value='原文';doc.getElementById('ratio').value='auto';p.w.fetch=async()=>({ok:true,json:async()=>({prompt:'优化文'})});await p.w.pfOptimizePrompt();
+    input.value='新的原文';doc.querySelector('[data-team-action="prompt-apply"]').click();assert.equal(input.value,'新的原文');
+    assert.deepEqual(p.errors,[]);
+  }finally{p.dom.window.close();}
+});
+
 uiTest('original layout IDs and CSS are preserved; inline event scripts are removed',()=>{
   const oldIds=[...original.matchAll(/\bid="([^"\s]+)"/g)].map(m=>m[1]);
   for(const id of oldIds)assert.ok(html.includes('id="'+id+'"'),id);
@@ -198,5 +289,16 @@ uiTest('node pool is collapsed below the image model and administrators can insp
     form.elements.apiKey.value='replacement-test-secret';form.elements.name.value='Updated node';await p.w.pfSaveNodeForm(form);assert.equal(calls.at(-1).body.apiKey,'replacement-test-secret');assert.equal(form.elements.apiKey.value,'');assert.equal(p.w.localStorage.getItem('pf_api_key'),null);
     doc.querySelector('[data-node-toggle="second-node"]').click();await tick();assert.equal(calls.at(-1).body.enabled,false);assert.equal(fold.open,true);assert.match(doc.getElementById('pfNodePoolList').textContent,/已停用/);
     p.w.pfSyncState({user:{id:'member',name:'成员',role:'member'}});assert.equal(doc.querySelector('[data-node-edit]'),null);assert.equal(doc.getElementById('pfNodeAdd').hidden,true);assert.deepEqual(p.errors,[]);
+  }finally{p.dom.window.close();}
+});
+
+uiTest('Gemini model is selectable and node editor saves its protocol without exposing the key',async()=>{
+  const model='gemini-3.1-flash-image';
+  const p=await page({preview:false,admin:true,defaultModel:'gpt-image-2.5-sunburst',imageModels:['gpt-image-2.5-sunburst',model]});try{
+    const doc=p.w.document;assert.ok(p.run("getAllModels('gpt25').some(m=>m.baseValue==='gemini-3.1-flash-image')"));
+    const nodes=[{id:'gemini-node',name:'CPA 谷歌生图',baseUrl:'https://cpa.example.test',hasKey:true,enabled:true,editEnabled:true,protocol:'gemini',imageModels:[model]}];
+    p.w.pfSyncState({imageNodes:nodes});p.w.pfEditPoolNode('gemini-node');const form=doc.getElementById('pfNodeForm');assert.equal(form.elements.protocol.value,'gemini');assert.equal(form.elements.apiKey.value,'');
+    let saved;p.w.pfApi=async(url,opts)=>{saved={url,...opts};return {imageNodes:nodes};};await p.w.pfSaveNodeForm(form);assert.equal(saved.body.protocol,'gemini');assert.equal(saved.body.imageModels[0],model);
+    p.run("applyModel(findModelByBaseValue('gemini-3.1-flash-image','gpt25').model)");assert.equal(doc.getElementById('mainModelSelect').value,model);assert.deepEqual(p.errors,[]);
   }finally{p.dom.window.close();}
 });

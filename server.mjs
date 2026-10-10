@@ -8,6 +8,7 @@ import { token,digest,equal,hashPassword,verifyPassword,seal,unseal,checkUpstrea
 import { generateCompatibleImage,optimizeCompatiblePrompt,checkCompatibleService,checkCompatibleTextService } from './lib/provider.mjs';
 import { configuredImageModels,configuredTextModels,validModelName } from './lib/models.mjs';
 import { textConfigured,textServiceConfig,updatedTextSettings } from './lib/text-service.mjs';
+import { optimizationContext,optimizationResult } from './lib/prompt-optimizer.mjs';
 import { imageNodes,availableImageNodes,allImageModels,imageNodeViews,selectImageNode,updatedImageNodes } from './lib/image-nodes.mjs';
 
 const root=path.dirname(fileURLToPath(import.meta.url));
@@ -30,11 +31,11 @@ export function createApplication(options={}){
   const active=new Map();const concurrency=Math.max(1,Math.min(5,Number(options.concurrency||process.env.GENERATION_CONCURRENCY)||2));let stopped=false;
   const generate=options.generate||generateCompatibleImage;
   const config=()=>db.prepare('SELECT * FROM settings WHERE id=1').get();
-  const publicConfig=()=>{const c=config(),nodes=availableImageNodes(c);return {teamName:c.team_name,configured:!!(nodes.length&&c.model),baseUrl:c.base_url,hasKey:!!c.api_key,model:c.model,imageModels:allImageModels(c),imageNodes:imageNodeViews(c),textModel:c.text_model,textConfigured:textConfigured(c),editEnabled:nodes.some(n=>n.edit_enabled)};};
+  const publicConfig=()=>{const c=config(),nodes=availableImageNodes(c);return {teamName:c.team_name,configured:!!(nodes.length&&c.model),baseUrl:c.base_url,hasKey:!!c.api_key,model:c.model,imageModels:allImageModels(c),imageNodes:imageNodeViews(c),textModel:c.text_model,textTimeout:c.text_timeout||120,textConfigured:textConfigured(c),editEnabled:nodes.some(n=>n.edit_enabled)};};
   const saveText=c=>db.prepare('UPDATE settings SET text_base_url=?,text_model=?,text_timeout=?,text_api_key=?,text_models=? WHERE id=1').run(c.base,c.model,c.timeout,c.secret,c.models);
-  async function optimizeText(c,prompt){
+  async function optimizeText(c,prompt,context={}){
     const service=textServiceConfig(c,key);
-    try{return await (options.optimize||optimizeCompatiblePrompt)(service,prompt);}
+    try{return optimizationResult(await (options.optimize?options.optimize(service,prompt,context):optimizeCompatiblePrompt(service,prompt,undefined,context)),prompt);}
     catch(e){let message=String(e.message||'请核对服务配置');if(service.apiKey)message=message.split(service.apiKey).join('[已隐藏]');fail(502,'提示词优化失败：'+message.slice(0,500));}
   }
   const tasks=()=>db.prepare('SELECT t.*,u.name AS owner_name FROM tasks t JOIN users u ON u.id=t.owner_id ORDER BY t.created_at DESC LIMIT 200').all().map(t=>({...t,reference_ids:JSON.parse(t.reference_ids),result_ids:JSON.parse(t.result_ids)}));
@@ -48,7 +49,7 @@ export function createApplication(options={}){
     if(!node?.api_key||!node.base_url)throw Object.assign(new Error('任务指定的图片节点未配置，请联系管理员'),{definitive:true});
     secret=unseal(node.api_key,key);
     const refs=[];for(const id of JSON.parse(task.reference_ids)){const asset=db.prepare('SELECT * FROM assets WHERE id=? AND archived=0').get(id);if(!asset)throw Object.assign(new Error('参考素材已被移出素材库，请重新选择'),{definitive:true});refs.push({...asset,data:await readFile(path.join(directory,'assets',asset.id+'.'+asset.ext))});}
-    const data=await generate({base_url:node.base_url,apiKey:secret,edit_enabled:node.edit_enabled,model:task.model},task,refs,controller.signal);
+    const data=await generate({base_url:node.base_url,apiKey:secret,edit_enabled:node.edit_enabled,protocol:node.protocol||'auto',model:task.model},task,refs,controller.signal);
     if(controller.signal.aborted)return;
     const asset=await saveAsset(data,'生成结果 · '+task.prompt.slice(0,30),task.owner_id,'result');
     db.prepare("UPDATE tasks SET status='completed',result_ids=?,finished_at=?,error='' WHERE id=? AND status='running'").run(JSON.stringify([asset.id]),now(),task.id);
@@ -93,20 +94,29 @@ export function createApplication(options={}){
         const task=db.prepare('SELECT t.*,u.name AS owner_name FROM tasks t JOIN users u ON u.id=t.owner_id WHERE t.id=?').get(p.split('/')[3]);if(!task)fail(404,'任务不存在');task.reference_ids=JSON.parse(task.reference_ids);task.result_ids=JSON.parse(task.result_ids);return send(res,200,{task});
       }
       if(p==='/api/prompt-optimize'&&method==='POST'){
-        const c=config();if(!textConfigured(c))fail(409,'请由管理员配置提示词优化模型');auditRate('optimize:'+u.id,15);const b=await body(req),prompt=text(b.prompt,8000);if(!prompt)fail(400,'请先输入提示词');
-        return send(res,200,{prompt:await optimizeText(c,prompt)});
+        const c=config();if(!textConfigured(c))fail(409,'请由管理员配置提示词优化模型');const b=await body(req);
+        if(typeof b.prompt==='string'&&b.prompt.length>8000)fail(400,'提示词过长，请控制在 8000 字以内');
+        const prompt=text(b.prompt,8000);if(!prompt)fail(400,'请先输入提示词');
+        const context=optimizationContext(b.context,c.model);
+        if(b.context?.imageModel&&!allImageModels(c).includes(context.imageModel))fail(400,'所选生图模型尚未配置，请刷新模型列表');
+        auditRate('optimize:'+u.id,15);
+        return send(res,200,{prompt:await optimizeText(c,prompt,context),context,referenceImagesAnalyzed:false});
       }
       if(p==='/api/tasks'&&method==='GET')return send(res,200,{tasks:tasks(),...publicConfig()});
       if(p==='/api/tasks'&&method==='POST'){
         const b=await body(req),c=config();if(!availableImageNodes(c).length||!c.model)fail(409,'请让管理员先配置并启用图片节点');const prompt=text(b.prompt,24000);if(!prompt)fail(400,'请输入画面要求');
         const size=text(b.size,30);const dims=size.split('x').map(Number);if(size!=='auto'&&(!/^\d{2,5}x\d{2,5}$/.test(size)||dims.some(n=>n<64||n>8192)||dims[0]*dims[1]>40000000))fail(400,'图片尺寸须在 64–8192 像素内，且总像素不超过 4000 万');
-        const ids=Array.isArray(b.referenceIds)?[...new Set(b.referenceIds)]:[];if(ids.length>12||ids.some(id=>typeof id!=='string'||!db.prepare('SELECT 1 FROM assets WHERE id=? AND archived=0').get(id)))fail(400,'参考图无效或超过 12 张');
+        const resolution=text(b.resolution,10).toUpperCase(),aspectRatio=text(b.aspectRatio,10);
+        if(resolution&&!['1K','2K','4K'].includes(resolution))fail(400,'分辨率请选择 1K、2K 或 4K');
+        if(aspectRatio&&(!/^\d{1,4}:\d{1,4}$/.test(aspectRatio)||aspectRatio.split(':').some(n=>Number(n)<1)))fail(400,'请选择有效的图片比例');
+        // 批量生图的固定产品图不设数量上限；请求体仍受 body 上限约束，且上游接口可能有自己的图片数量限制。
+        const ids=Array.isArray(b.referenceIds)?[...new Set(b.referenceIds)]:[];if(ids.some(id=>typeof id!=='string'||!db.prepare('SELECT 1 FROM assets WHERE id=? AND archived=0').get(id)))fail(400,'参考图无效');
         const requestKey=text(b.requestKey,100);if(requestKey.length<16)fail(400,'请求标识无效');const existing=db.prepare('SELECT id FROM tasks WHERE request_key=? AND owner_id=?').get(requestKey,u.id);if(existing)return send(res,200,existing);
         const model=b.model===undefined||b.model===''||b.model==='team-image'?c.model:b.model;
         if(!validModelName(model)||!allImageModels(c).includes(model))fail(400,'所选模型不在已配置的生图模型列表中，请刷新页面或联系管理员');
         const node=selectImageNode(c,model,!!ids.length,options.randomNodeIndex);
         auditRate('generate:'+u.id,40);if(db.prepare("SELECT COUNT(*) AS n FROM tasks WHERE status IN ('waiting','running')").get().n>=100)fail(429,'队列已满，请等待任务完成');
-        const id=randomUUID();db.prepare('INSERT INTO tasks(id,prompt,model,size,reference_ids,status,owner_id,created_at,request_key,node_id,node_name,node_base_url) VALUES(?,?,?,?,?,\'waiting\',?,?,?,?,?,?)').run(id,prompt,model,size,JSON.stringify(ids),u.id,now(),requestKey,node.id,node.name,node.base_url);send(res,201,{id});pump();return;
+        const id=randomUUID();db.prepare('INSERT INTO tasks(id,prompt,model,size,reference_ids,status,owner_id,created_at,request_key,node_id,node_name,node_base_url,resolution,aspect_ratio) VALUES(?,?,?,?,?,\'waiting\',?,?,?,?,?,?,?,?)').run(id,prompt,model,size,JSON.stringify(ids),u.id,now(),requestKey,node.id,node.name,node.base_url,resolution,aspectRatio);send(res,201,{id});pump();return;
       }
       if(/^\/api\/tasks\/[\w-]+\/cancel$/.test(p)&&method==='POST'){const id=p.split('/')[3],t=db.prepare('SELECT * FROM tasks WHERE id=?').get(id);if(!t)fail(404,'任务不存在');if(t.owner_id!==u.id&&u.role!=='admin')fail(403,'只能取消自己的任务');if(t.status==='waiting')db.prepare("UPDATE tasks SET status='cancelled',finished_at=?,error='尚未提交到图片服务，已取消' WHERE id=?").run(now(),id);else if(t.status==='running'){db.prepare("UPDATE tasks SET status='uncertain',finished_at=?,error='已停止等待，上游可能继续处理；再次生成前请先核对上游记录' WHERE id=?").run(now(),id);active.get(id)?.abort();}return send(res,200,{ok:true});}
       if(p==='/api/settings'&&method==='GET'){if(u.role!=='admin')fail(403,'仅管理员可查看接口设置');const c=config();return send(res,200,{...publicConfig(),imageModels:configuredImageModels(c),editEnabled:!!c.edit_enabled,textBaseUrl:c.text_base_url,textTimeout:c.text_timeout,textModels:configuredTextModels(c),hasTextKey:!!c.text_api_key});}
@@ -120,7 +130,7 @@ export function createApplication(options={}){
         if(u.role!=='admin')fail(403,'仅管理员可检测生图节点');
         const c=config(),node=imageNodes(c).find(n=>n.id===p.split('/')[4]);if(!node)fail(404,'节点不存在');
         if(!node.base_url||!node.api_key)fail(409,'请先保存节点地址与密钥');auditRate('node-check:'+u.id,60);
-        const result=await(options.checkService||checkCompatibleService)({base_url:node.base_url,apiKey:unseal(node.api_key,key),model:node.image_models.includes(c.model)?c.model:node.image_models[0]});return send(res,200,{...result,nodeId:node.id});
+        const result=await(options.checkService||checkCompatibleService)({base_url:node.base_url,apiKey:unseal(node.api_key,key),protocol:node.protocol||'auto',model:node.image_models.includes(c.model)?c.model:node.image_models[0]});return send(res,200,{...result,nodeId:node.id});
       }
       if(p==='/api/settings/text'&&method==='POST'){
         if(u.role!=='admin')fail(403,'仅管理员可修改文字服务');

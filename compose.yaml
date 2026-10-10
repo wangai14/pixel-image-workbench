@@ -1,0 +1,43 @@
+name: pixelforge
+
+services:
+  app:
+    image: pixelroom-team-app:local
+    build:
+      context: .
+    container_name: pixelforge
+    restart: unless-stopped
+    init: true
+    env_file:
+      - .env
+    environment:
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: "4187"
+      DATA_DIR: /app/data
+    ports:
+      - "${PIXELFORGE_BIND_IP:-127.0.0.1}:${PIXELFORGE_PORT:-4187}:4187"
+    volumes:
+      - type: bind
+        source: ./data
+        target: /app/data
+        bind:
+          create_host_path: false
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    healthcheck:
+      test: ["CMD", "node", "scripts/docker-healthcheck.mjs"]
+      interval: 30s
+      timeout: 6s
+      start_period: 15s
+      retries: 3
