@@ -5,10 +5,16 @@ import { readFile,writeFile,unlink } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { openStore } from './lib/store.mjs';
 import { token,digest,equal,hashPassword,verifyPassword,seal,unseal,checkUpstreamUrl,imageInfo } from './lib/security.mjs';
-import { generateCompatibleImage,optimizeCompatiblePrompt,checkCompatibleService,checkCompatibleTextService } from './lib/provider.mjs';
+import { generateCompatibleImage,optimizeCompatiblePrompt,writeCompatiblePrompt,planCompatiblePrompt,checkCompatibleService,checkCompatibleTextService } from './lib/provider.mjs';
 import { configuredImageModels,configuredTextModels,validModelName } from './lib/models.mjs';
 import { textConfigured,textServiceConfig,updatedTextSettings } from './lib/text-service.mjs';
 import { optimizationContext,optimizationResult } from './lib/prompt-optimizer.mjs';
+import { targetPlatform,withTargetPlatformPrompt } from './lib/platforms.mjs';
+import { outputLanguage,withOutputLanguagePrompt } from './lib/languages.mjs';
+import { writingReferences,MAX_WRITING_BYTES } from './lib/prompt-writer.mjs';
+import { normalizePromptPlan,compilePromptPlan } from './lib/prompt-plan.mjs';
+import { assertCreativeInputs } from './lib/creative-goals.mjs';
+import { submitSuiteTasks } from './lib/suite-tasks.mjs';
 import { imageNodes,availableImageNodes,allImageModels,imageNodeViews,selectImageNode,updatedImageNodes } from './lib/image-nodes.mjs';
 
 const root=path.dirname(fileURLToPath(import.meta.url));
@@ -31,6 +37,12 @@ export function createApplication(options={}){
   const active=new Map();const concurrency=Math.max(1,Math.min(5,Number(options.concurrency||process.env.GENERATION_CONCURRENCY)||2));let stopped=false;
   const generate=options.generate||generateCompatibleImage;
   const config=()=>db.prepare('SELECT * FROM settings WHERE id=1').get();
+  function nodeActivity(id){
+    const match="(node_id=? OR (node_id='' AND ?='primary'))";
+    const lastTask=db.prepare("SELECT model,status,created_at,started_at,finished_at FROM tasks WHERE "+match+" AND (started_at IS NOT NULL OR status='completed') AND status IN ('running','completed','failed','uncertain') ORDER BY COALESCE(finished_at,started_at,created_at) DESC,rowid DESC LIMIT 1").get(id,id)||null;
+    const lastSuccess=db.prepare("SELECT model,created_at,finished_at FROM tasks WHERE "+match+" AND status='completed' ORDER BY COALESCE(finished_at,created_at) DESC,rowid DESC LIMIT 1").get(id,id)||null;
+    return {lastTask,lastSuccess};
+  }
   const publicConfig=()=>{const c=config(),nodes=availableImageNodes(c);return {teamName:c.team_name,configured:!!(nodes.length&&c.model),baseUrl:c.base_url,hasKey:!!c.api_key,model:c.model,imageModels:allImageModels(c),imageNodes:imageNodeViews(c),textModel:c.text_model,textTimeout:c.text_timeout||120,textConfigured:textConfigured(c),editEnabled:nodes.some(n=>n.edit_enabled)};};
   const saveText=c=>db.prepare('UPDATE settings SET text_base_url=?,text_model=?,text_timeout=?,text_api_key=?,text_models=? WHERE id=1').run(c.base,c.model,c.timeout,c.secret,c.models);
   async function optimizeText(c,prompt,context={}){
@@ -41,7 +53,7 @@ export function createApplication(options={}){
   const tasks=()=>db.prepare('SELECT t.*,u.name AS owner_name FROM tasks t JOIN users u ON u.id=t.owner_id ORDER BY t.created_at DESC LIMIT 200').all().map(t=>({...t,reference_ids:JSON.parse(t.reference_ids),result_ids:JSON.parse(t.result_ids)}));
   function auditRate(id,max){db.prepare('DELETE FROM rate_limits WHERE expires<?').run(Date.now());const row=db.prepare('SELECT * FROM rate_limits WHERE id=?').get(id);if(!row){db.prepare('INSERT INTO rate_limits VALUES(?,1,?)').run(id,Date.now()+15*60*1000);return;}if(row.count>=max)fail(429,'尝试过于频繁，请稍后再试');db.prepare('UPDATE rate_limits SET count=count+1 WHERE id=?').run(id);}
   function send(res,status,data){res.writeHead(status,{'Content-Type':'application/json; charset=utf-8'});res.end(JSON.stringify(data));}
-  function session(req){const raw=(req.headers.cookie||'').split(';').map(v=>v.trim()).find(v=>v.startsWith('pixelroom='))?.slice(10);if(!raw)return null;const row=db.prepare('SELECT s.csrf,s.expires,u.* FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.hash=?').get(digest(raw));return row&&row.expires>Date.now()&&!row.disabled?row:null;}
+  function session(req){const raw=(req.headers.cookie||'').split(';').map(v=>v.trim()).find(v=>v.startsWith('pixelroom='))?.slice(10);if(!raw)return null;const row=db.prepare('SELECT s.csrf,s.expires,u.* FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.hash=?').get(digest(raw));return row&&row.expires>Date.now()&&!row.disabled&&!row.deleted_at?row:null;}
   function setSession(res,user,secureCookie){const value=token(),csrf=token();db.prepare('DELETE FROM sessions WHERE expires<?').run(Date.now());db.prepare('INSERT INTO sessions VALUES(?,?,?,?)').run(digest(value),user.id,csrf,Date.now()+7*86400000);res.setHeader('Set-Cookie','pixelroom='+value+'; HttpOnly; SameSite=Strict; Path=/; Max-Age=604800'+(secureCookie?'; Secure':''));return csrf;}
   async function saveAsset(data,name,owner,kind){if(data.length>20*1024*1024)fail(413,'图片过大');const info=imageInfo(data),id=randomUUID();const file=path.join(directory,'assets',id+'.'+info.ext);await writeFile(file,data,{flag:'wx',mode:0o600});try{db.prepare('INSERT INTO assets(id,name,mime,ext,width,height,bytes,owner_id,kind,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)').run(id,text(name,160)||'未命名图片',info.mime,info.ext,info.width,info.height,data.length,owner,kind,now());}catch(e){await unlink(file).catch(()=>{});throw e;}return db.prepare('SELECT * FROM assets WHERE id=?').get(id);}
   async function run(task,controller){let secret='';try{
@@ -49,7 +61,8 @@ export function createApplication(options={}){
     if(!node?.api_key||!node.base_url)throw Object.assign(new Error('任务指定的图片节点未配置，请联系管理员'),{definitive:true});
     secret=unseal(node.api_key,key);
     const refs=[];for(const id of JSON.parse(task.reference_ids)){const asset=db.prepare('SELECT * FROM assets WHERE id=? AND archived=0').get(id);if(!asset)throw Object.assign(new Error('参考素材已被移出素材库，请重新选择'),{definitive:true});refs.push({...asset,data:await readFile(path.join(directory,'assets',asset.id+'.'+asset.ext))});}
-    const data=await generate({base_url:node.base_url,apiKey:secret,edit_enabled:node.edit_enabled,protocol:node.protocol||'auto',model:task.model},task,refs,controller.signal);
+    const requestTask={...task,prompt:withOutputLanguagePrompt(withTargetPlatformPrompt(task.prompt,task.target_platform),task.output_language)};
+    const data=await generate({base_url:node.base_url,apiKey:secret,edit_enabled:node.edit_enabled,protocol:node.protocol||'auto',model:task.model},requestTask,refs,controller.signal);
     if(controller.signal.aborted)return;
     const asset=await saveAsset(data,'生成结果 · '+task.prompt.slice(0,30),task.owner_id,'result');
     db.prepare("UPDATE tasks SET status='completed',result_ids=?,finished_at=?,error='' WHERE id=? AND status='running'").run(JSON.stringify([asset.id]),now(),task.id);
@@ -75,13 +88,14 @@ export function createApplication(options={}){
         const b=await body(req);const local=['127.0.0.1','::1','::ffff:127.0.0.1'].includes(req.socket.remoteAddress)&&['127.0.0.1','localhost','[::1]'].includes(new URL(actualOrigin).hostname);
         if(setupToken?!equal(b.setupToken||'',setupToken):!local)fail(403,'请在服务器本机创建管理员，或填写部署时设置的初始化口令');
         const email=text(b.email,254).toLowerCase(),name=text(b.name,50);if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)||!name)fail(400,'请填写姓名和有效邮箱');const hash=await hashPassword(b.password);const id=randomUUID();
-        db.exec('BEGIN IMMEDIATE');try{if(db.prepare('SELECT 1 FROM users LIMIT 1').get())fail(409,'管理员已创建');db.prepare('INSERT INTO users VALUES(?,?,?,?,?,0,?)').run(id,email,name,hash,'admin',now());db.exec('COMMIT');}catch(e){db.exec('ROLLBACK');throw e;}
+        db.exec('BEGIN IMMEDIATE');try{if(db.prepare('SELECT 1 FROM users LIMIT 1').get())fail(409,'管理员已创建');db.prepare('INSERT INTO users(id,email,name,password,role,disabled,created_at) VALUES(?,?,?,?,?,0,?)').run(id,email,name,hash,'admin',now());db.exec('COMMIT');}catch(e){db.exec('ROLLBACK');throw e;}
         const created=db.prepare('SELECT * FROM users WHERE id=?').get(id);return send(res,201,{user:userView(created),csrf:setSession(res,created,secureCookie),...publicConfig()});
       }
       if(p==='/api/auth/login'&&method==='POST'){
         const b=await body(req);const email=text(b.email,254).toLowerCase();auditRate('login-ip:'+req.socket.remoteAddress,40);auditRate('login-email:'+digest(email),12);
-        const found=db.prepare('SELECT * FROM users WHERE email=?').get(email);if(!found||found.disabled||!await verifyPassword(b.password,found.password))fail(401,'邮箱或密码不正确');
-        db.prepare('DELETE FROM rate_limits WHERE id=?').run('login-email:'+digest(email));return send(res,200,{user:userView(found),csrf:setSession(res,found,secureCookie),...publicConfig()});
+        const found=db.prepare("SELECT * FROM users WHERE email=? AND deleted_at=''").get(email);if(!found||found.disabled||!await verifyPassword(b.password,found.password))fail(401,'邮箱或密码不正确');
+        const current=db.prepare("SELECT * FROM users WHERE id=? AND deleted_at=''").get(found.id);if(!current||current.disabled||current.password!==found.password)fail(401,'邮箱或密码不正确');
+        db.prepare('DELETE FROM rate_limits WHERE id=?').run('login-email:'+digest(email));return send(res,200,{user:userView(current),csrf:setSession(res,current,secureCookie),...publicConfig()});
       }
       if(p.startsWith('/api/')||p.startsWith('/media/')){
         if(!u)fail(401,'请先登录');if(['POST','PATCH','DELETE'].includes(method)&&!equal(req.headers['x-csrf-token']||'',u.csrf))fail(403,'会话校验失败，请刷新页面');
@@ -98,13 +112,49 @@ export function createApplication(options={}){
         if(typeof b.prompt==='string'&&b.prompt.length>8000)fail(400,'提示词过长，请控制在 8000 字以内');
         const prompt=text(b.prompt,8000);if(!prompt)fail(400,'请先输入提示词');
         const context=optimizationContext(b.context,c.model);
+        assertCreativeInputs(context);
         if(b.context?.imageModel&&!allImageModels(c).includes(context.imageModel))fail(400,'所选生图模型尚未配置，请刷新模型列表');
         auditRate('optimize:'+u.id,15);
         return send(res,200,{prompt:await optimizeText(c,prompt,context),context,referenceImagesAnalyzed:false});
       }
+      if(p==='/api/prompt-write'&&method==='POST'){
+        const c=config();if(!textConfigured(c))fail(409,'请由管理员配置支持图片理解的文字模型');const b=await body(req);
+        if(b.format!==undefined&&b.format!=='plan')fail(400,'帮写输出格式无效');
+        if(b.prompt!==undefined&&typeof b.prompt!=='string')fail(400,'补充需求格式无效');
+        if(b.prompt?.length>8000)fail(400,'补充需求过长，请控制在 8000 字以内');
+        const prompt=text(b.prompt,8000),context=optimizationContext(b.context,c.model);
+        assertCreativeInputs(context);
+        if(b.context?.imageModel&&!allImageModels(c).includes(context.imageModel))fail(400,'所选生图模型尚未配置，请刷新模型列表');
+        const selected=writingReferences(b.references,context),references=[];let totalBytes=0;
+        const assets=selected.map(ref=>{const asset=db.prepare('SELECT * FROM assets WHERE id=? AND archived=0').get(ref.id);if(!asset)fail(400,'分析图片不可用，请重新上传或选择参考图');totalBytes+=asset.bytes;return {...asset,role:ref.role};});
+        if(totalBytes>MAX_WRITING_BYTES)fail(413,'分析图片合计不能超过 24 MB，请压缩图片或减少分析数量');
+        for(const asset of assets){const data=await readFile(path.join(directory,'assets',asset.id+'.'+asset.ext));const info=imageInfo(data);references.push({...info,role:asset.role,data});}
+        auditRate('optimize:'+u.id,15);
+        const service=textServiceConfig(c,key);let result;
+        try{
+          if(b.format==='plan'){
+            const plan=normalizePromptPlan(await (options.planPrompt?options.planPrompt(service,prompt,references,context):planCompatiblePrompt(service,prompt,references,context)),502);
+            result=compilePromptPlan(plan,prompt,context);
+          }else result={prompt:optimizationResult(await (options.writePrompt?options.writePrompt(service,prompt,references,context):writeCompatiblePrompt(service,prompt,references,context)),prompt)};
+        }
+        catch(e){let message=String(e.message||'请核对看图模型配置');if(service.apiKey)message=message.split(service.apiKey).join('[已隐藏]');fail(502,'AI 帮写失败：'+message.slice(0,500));}
+        return send(res,200,{...result,context,referenceImagesAnalyzed:true,analyzedImageCount:references.length});
+      }
+      if(p==='/api/prompt-plan/compile'&&method==='POST'){
+        const b=await body(req),context=optimizationContext(b.context,config().model);
+        if(b.prompt!==undefined&&typeof b.prompt!=='string')fail(400,'原始需求格式无效');
+        const result=compilePromptPlan(b.plan,b.prompt??'',context);
+        return send(res,200,{...result,context,usesAI:false});
+      }
       if(p==='/api/tasks'&&method==='GET')return send(res,200,{tasks:tasks(),...publicConfig()});
+      if(p==='/api/tasks/suite'&&method==='POST'){
+        const result=submitSuiteTasks(db,config(),u.id,await body(req),{auditRate,randomNodeIndex:options.randomNodeIndex});
+        send(res,result.alreadySubmitted?200:201,result);pump();return;
+      }
       if(p==='/api/tasks'&&method==='POST'){
         const b=await body(req),c=config();if(!availableImageNodes(c).length||!c.model)fail(409,'请让管理员先配置并启用图片节点');const prompt=text(b.prompt,24000);if(!prompt)fail(400,'请输入画面要求');
+        const platform=targetPlatform(b.targetPlatform).value;
+        const language=outputLanguage(b.outputLanguage)?.value||'';
         const size=text(b.size,30);const dims=size.split('x').map(Number);if(size!=='auto'&&(!/^\d{2,5}x\d{2,5}$/.test(size)||dims.some(n=>n<64||n>8192)||dims[0]*dims[1]>40000000))fail(400,'图片尺寸须在 64–8192 像素内，且总像素不超过 4000 万');
         const resolution=text(b.resolution,10).toUpperCase(),aspectRatio=text(b.aspectRatio,10);
         if(resolution&&!['1K','2K','4K'].includes(resolution))fail(400,'分辨率请选择 1K、2K 或 4K');
@@ -116,7 +166,7 @@ export function createApplication(options={}){
         if(!validModelName(model)||!allImageModels(c).includes(model))fail(400,'所选模型不在已配置的生图模型列表中，请刷新页面或联系管理员');
         const node=selectImageNode(c,model,!!ids.length,options.randomNodeIndex);
         auditRate('generate:'+u.id,40);if(db.prepare("SELECT COUNT(*) AS n FROM tasks WHERE status IN ('waiting','running')").get().n>=100)fail(429,'队列已满，请等待任务完成');
-        const id=randomUUID();db.prepare('INSERT INTO tasks(id,prompt,model,size,reference_ids,status,owner_id,created_at,request_key,node_id,node_name,node_base_url,resolution,aspect_ratio) VALUES(?,?,?,?,?,\'waiting\',?,?,?,?,?,?,?,?)').run(id,prompt,model,size,JSON.stringify(ids),u.id,now(),requestKey,node.id,node.name,node.base_url,resolution,aspectRatio);send(res,201,{id});pump();return;
+        const id=randomUUID();db.prepare('INSERT INTO tasks(id,prompt,model,size,reference_ids,status,owner_id,created_at,request_key,node_id,node_name,node_base_url,resolution,aspect_ratio,target_platform,output_language) VALUES(?,?,?,?,?,\'waiting\',?,?,?,?,?,?,?,?,?,?)').run(id,prompt,model,size,JSON.stringify(ids),u.id,now(),requestKey,node.id,node.name,node.base_url,resolution,aspectRatio,platform,language);send(res,201,{id});pump();return;
       }
       if(/^\/api\/tasks\/[\w-]+\/cancel$/.test(p)&&method==='POST'){const id=p.split('/')[3],t=db.prepare('SELECT * FROM tasks WHERE id=?').get(id);if(!t)fail(404,'任务不存在');if(t.owner_id!==u.id&&u.role!=='admin')fail(403,'只能取消自己的任务');if(t.status==='waiting')db.prepare("UPDATE tasks SET status='cancelled',finished_at=?,error='尚未提交到图片服务，已取消' WHERE id=?").run(now(),id);else if(t.status==='running'){db.prepare("UPDATE tasks SET status='uncertain',finished_at=?,error='已停止等待，上游可能继续处理；再次生成前请先核对上游记录' WHERE id=?").run(now(),id);active.get(id)?.abort();}return send(res,200,{ok:true});}
       if(p==='/api/settings'&&method==='GET'){if(u.role!=='admin')fail(403,'仅管理员可查看接口设置');const c=config();return send(res,200,{...publicConfig(),imageModels:configuredImageModels(c),editEnabled:!!c.edit_enabled,textBaseUrl:c.text_base_url,textTimeout:c.text_timeout,textModels:configuredTextModels(c),hasTextKey:!!c.text_api_key});}
@@ -130,7 +180,7 @@ export function createApplication(options={}){
         if(u.role!=='admin')fail(403,'仅管理员可检测生图节点');
         const c=config(),node=imageNodes(c).find(n=>n.id===p.split('/')[4]);if(!node)fail(404,'节点不存在');
         if(!node.base_url||!node.api_key)fail(409,'请先保存节点地址与密钥');auditRate('node-check:'+u.id,60);
-        const result=await(options.checkService||checkCompatibleService)({base_url:node.base_url,apiKey:unseal(node.api_key,key),protocol:node.protocol||'auto',model:node.image_models.includes(c.model)?c.model:node.image_models[0]});return send(res,200,{...result,nodeId:node.id});
+        const result=await(options.checkService||checkCompatibleService)({base_url:node.base_url,apiKey:unseal(node.api_key,key),protocol:node.protocol||'auto',model:node.image_models.includes(c.model)?c.model:node.image_models[0]});return send(res,200,{...result,checkType:'catalog',nodeId:node.id,activity:nodeActivity(node.id)});
       }
       if(p==='/api/settings/text'&&method==='POST'){
         if(u.role!=='admin')fail(403,'仅管理员可修改文字服务');
@@ -149,7 +199,7 @@ export function createApplication(options={}){
         const c=config();if(!c.base_url||!c.api_key||!c.model)fail(409,'请先保存完整的节点地址、密钥和图片模型');
         auditRate('node-check:'+u.id,15);
         const result=await(options.checkService||checkCompatibleService)({...c,apiKey:unseal(c.api_key,key)});
-        return send(res,200,result);
+        return send(res,200,{...result,checkType:'catalog',activity:nodeActivity('primary')});
       }
       if(p==='/api/settings'&&method==='POST'){
         if(u.role!=='admin')fail(403,'仅管理员可修改接口设置');
@@ -168,11 +218,21 @@ export function createApplication(options={}){
         }catch(e){db.exec('ROLLBACK');throw e;}
         return send(res,200,publicConfig());
       }
-      if(p==='/api/members'&&method==='GET'){if(u.role!=='admin')fail(403,'仅管理员可管理成员');return send(res,200,{members:db.prepare('SELECT * FROM users ORDER BY created_at').all().map(userView)});}
-      if(p==='/api/members'&&method==='POST'){if(u.role!=='admin')fail(403,'仅管理员可创建成员');const b=await body(req),email=text(b.email,254).toLowerCase(),name=text(b.name,50);if(!name||!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))fail(400,'请填写姓名和有效邮箱');if(db.prepare('SELECT 1 FROM users WHERE email=?').get(email))fail(409,'邮箱已存在');const hashed=await hashPassword(b.password);db.prepare('INSERT INTO users VALUES(?,?,?,?,?,0,?)').run(randomUUID(),email,name,hashed,b.role==='admin'?'admin':'member',now());return send(res,201,{ok:true});}
-      if(/^\/api\/members\/[\w-]+$/.test(p)&&method==='PATCH'){if(u.role!=='admin')fail(403,'仅管理员可操作');const id=p.split('/')[3];if(id===u.id)fail(400,'不能停用当前账号');const b=await body(req);db.prepare('UPDATE users SET disabled=? WHERE id=?').run(b.disabled?1:0,id);if(b.disabled)db.prepare('DELETE FROM sessions WHERE user_id=?').run(id);return send(res,200,{ok:true});}
+      if(p==='/api/members'&&method==='GET'){if(u.role!=='admin')fail(403,'仅管理员可管理成员');return send(res,200,{members:db.prepare("SELECT * FROM users WHERE deleted_at='' ORDER BY created_at").all().map(userView)});}
+      if(p==='/api/members'&&method==='POST'){if(u.role!=='admin')fail(403,'仅管理员可创建成员');const b=await body(req),email=text(b.email,254).toLowerCase(),name=text(b.name,50);if(!name||!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))fail(400,'请填写姓名和有效邮箱');if(db.prepare('SELECT 1 FROM users WHERE email=?').get(email))fail(409,'邮箱已存在');const hashed=await hashPassword(b.password);db.prepare('INSERT INTO users(id,email,name,password,role,disabled,created_at) VALUES(?,?,?,?,?,0,?)').run(randomUUID(),email,name,hashed,b.role==='admin'?'admin':'member',now());return send(res,201,{ok:true});}
+      if(/^\/api\/members\/[\w-]+$/.test(p)&&method==='PATCH'){if(u.role!=='admin')fail(403,'仅管理员可操作');const id=p.split('/')[3];if(id===u.id)fail(400,'不能停用当前账号');const b=await body(req);const result=db.prepare("UPDATE users SET disabled=? WHERE id=? AND deleted_at=''").run(b.disabled?1:0,id);if(!result.changes)fail(404,'成员不存在或已删除');if(b.disabled)db.prepare('DELETE FROM sessions WHERE user_id=?').run(id);return send(res,200,{ok:true});}
+      if(/^\/api\/members\/[\w-]+$/.test(p)&&method==='DELETE'){
+        if(u.role!=='admin')fail(403,'仅管理员可删除成员');const id=p.split('/')[3];if(id===u.id)fail(400,'不能删除当前登录账号');
+        // Keep ownership references so shared assets and in-flight tasks remain valid.
+        db.exec('BEGIN IMMEDIATE');try{
+          const result=db.prepare("UPDATE users SET deleted_at=?,disabled=1,email=?,password='' WHERE id=? AND deleted_at=''").run(now(),'deleted:'+id,id);
+          if(!result.changes)fail(404,'成员不存在或已删除');
+          db.prepare('DELETE FROM sessions WHERE user_id=?').run(id);db.exec('COMMIT');
+        }catch(e){db.exec('ROLLBACK');throw e;}
+        return send(res,200,{ok:true});
+      }
       if(p==='/api/account/password'&&method==='POST'){const b=await body(req);auditRate('password:'+u.id,10);if(!await verifyPassword(b.currentPassword,u.password))fail(400,'当前密码不正确');const hashed=await hashPassword(b.newPassword);db.prepare('UPDATE users SET password=? WHERE id=?').run(hashed,u.id);db.prepare('DELETE FROM sessions WHERE user_id=?').run(u.id);return send(res,200,{csrf:setSession(res,u,secureCookie)});}
-      const files={'/':'pixelforge.html','/preview':'pixelforge.html','/pixelforge.js':'pixelforge.js','/pixelforge.css':'pixelforge.css','/pf-team.js':'pf-team.js','/pf-team.css':'pf-team.css','/pf-actions.js':'pf-actions.js','/favicon.svg':'favicon.svg'};
+      const files={'/':'pixelforge.html','/preview':'pixelforge.html','/pixelforge.js':'pixelforge.js','/pixelforge.css':'pixelforge.css','/pf-team.js':'pf-team.js','/pf-goals.js':'pf-goals.js','/pf-team.css':'pf-team.css','/pf-actions.js':'pf-actions.js','/favicon.svg':'favicon.svg'};
       if(method==='GET'&&files[p]){const filename=files[p];
         if(filename==='pixelforge.html')res.setHeader('Content-Security-Policy',"default-src 'self'; script-src 'self'; script-src-attr 'none'; style-src 'self' 'unsafe-inline' https://cdnjs.cloudflare.com; font-src 'self' https://cdnjs.cloudflare.com; img-src 'self' blob: data:; connect-src 'self' blob: data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'");res.setHeader('Content-Type',filename.endsWith('.js')?'text/javascript; charset=utf-8':filename.endsWith('.css')?'text/css; charset=utf-8':filename.endsWith('.svg')?'image/svg+xml':'text/html; charset=utf-8');res.end(await readFile(path.join(root,'public',filename)));return;}
       fail(404,'页面或接口不存在');

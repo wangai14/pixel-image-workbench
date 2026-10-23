@@ -2,12 +2,12 @@
 //   node scripts/check-data.mjs            (run from the project root)
 // Prints counts and whether the encrypted API keys still decrypt with data/.master-key.
 // Never prints full secrets.
-import { openStore } from '../lib/store.mjs';
+import { openStoreReadOnly } from '../lib/store.mjs';
 import { unseal } from '../lib/security.mjs';
 import path from 'node:path';
 
 const directory = path.resolve(process.env.DATA_DIR || 'data');
-const { db, key } = openStore(directory);
+const { db, key } = openStoreReadOnly(directory);
 
 const mask = (value) => {
   if (!value) return '(empty)';
@@ -55,3 +55,4 @@ try {
 }
 console.log('text service :', settings.text_base_url || '(not configured)', settings.text_model || '', textState);
 console.log('image models :', settings.image_models);
+db.close();

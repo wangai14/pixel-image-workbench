@@ -17,7 +17,7 @@ test('random node routing respects model/edit support, credentials, queue pinnin
   async function waitDone(id){for(let i=0;i<100;i++){const t=app.store.db.prepare('SELECT * FROM tasks WHERE id=?').get(id);if(!['waiting','running'].includes(t.status))return t;await tick();}throw new Error('task did not finish');}
   try{
     const setup=await request('/api/auth/setup',{method:'POST',body:{name:'Admin',email:'node-admin@example.test',password:'test-only-password'}});const admin={cookie:setup.headers.get('set-cookie').split(';')[0],csrf:setup.data.csrf};
-    await request('/api/settings',{method:'POST',user:admin,body:{baseUrl:'https://primary.example.test/v1',apiKey:'primary-secret',model:'image-one',imageModels:['image-one','image-two'],editEnabled:true}});
+    await request('/api/settings',{method:'POST',user:admin,body:{baseUrl:'https://primary.example.test/v1',apiKey:'primary-secret',model:'image-one',imageModels:['image-one','codex-gpt-image-2'],editEnabled:true}});
     const node={name:'Second node',baseUrl:'https://second.example.test/v1',apiKey:'second-secret',imageModels:['image-one'],enabled:true,editEnabled:false};
     const saved=await request('/api/settings/nodes',{method:'POST',user:admin,body:node});assert.equal(saved.status,200);assert.equal(saved.data.imageNodes.length,2);assert.ok(!JSON.stringify(saved.data).includes(node.apiKey));
     const extra=saved.data.imageNodes.find(n=>n.id!=='primary');assert.ok(extra.id);assert.equal(extra.hasKey,true);
@@ -31,7 +31,10 @@ test('random node routing respects model/edit support, credentials, queue pinnin
     const task={prompt:'产品图',model:'image-one',size:'1024x1024',referenceIds:[],requestKey:randomUUID()};
     const first=await request('/api/tasks',{method:'POST',user:member,body:task});assert.equal(first.status,201);const finished=await waitDone(first.data.id);assert.equal(finished.node_id,extra.id);assert.equal(finished.node_name,'Renamed');assert.equal(calls[0].c.apiKey,'second-secret');assert.equal(calls[0].c.base_url,node.baseUrl);
     const duplicate=await request('/api/tasks',{method:'POST',user:member,body:task});assert.equal(duplicate.data.id,first.data.id);assert.equal(calls.length,1);
-    const other=await request('/api/tasks',{method:'POST',user:member,body:{...task,model:'image-two',requestKey:randomUUID()}});assert.equal((await waitDone(other.data.id)).node_id,'primary');assert.equal(calls.at(-1).c.apiKey,'primary-secret');
+    const other=await request('/api/tasks',{method:'POST',user:member,body:{...task,model:'codex-gpt-image-2',requestKey:randomUUID()}});assert.equal((await waitDone(other.data.id)).node_id,'primary');assert.equal(calls.at(-1).c.apiKey,'primary-secret');assert.equal(calls.at(-1).t.model,'codex-gpt-image-2');
+    const primaryCheck=await request('/api/settings/check',{method:'POST',user:admin});
+    assert.equal(primaryCheck.data.checkType,'catalog');assert.equal(primaryCheck.data.activity.lastTask.status,'completed');assert.equal(primaryCheck.data.activity.lastSuccess.model,'codex-gpt-image-2');
+    assert.ok(!JSON.stringify(primaryCheck.data).includes('primary-secret'));
     app.store.db.prepare("INSERT INTO assets(id,name,mime,ext,width,height,bytes,owner_id,kind,created_at) VALUES('reference','ref','image/png','png',1,1,10,?,'upload',?)").run(setup.data.user.id,new Date().toISOString());
     await request('/api/settings/nodes',{method:'POST',user:admin,body:{id:'primary',enabled:false}});
     const unsupported=await request('/api/tasks',{method:'POST',user:member,body:{...task,referenceIds:['reference'],requestKey:randomUUID()}});assert.equal(unsupported.status,409);
@@ -40,6 +43,9 @@ test('random node routing respects model/edit support, credentials, queue pinnin
     assert.equal((await request('/api/settings/nodes',{method:'POST',user:admin,body:{id:extra.id,enabled:false}})).status,409);
     mode='success';release();await waitDone(blocked.data.id);await waitDone(queued.data.id);
     mode='fail';const failed=await request('/api/tasks',{method:'POST',user:member,body:{...task,requestKey:randomUUID()}});const error=await waitDone(failed.data.id);assert.equal(error.status,'failed');assert.ok(!error.error.includes('second-secret'));const count=calls.length;await tick();assert.equal(calls.length,count);
+    const failedCheck=await request('/api/settings/nodes/'+extra.id+'/check',{method:'POST',user:admin});
+    assert.equal(failedCheck.data.activity.lastTask.status,'failed');assert.equal(failedCheck.data.activity.lastSuccess.model,'image-one');
+    assert.ok(!JSON.stringify(failedCheck.data).includes('second-secret'));assert.equal(calls.length,count);
     await request('/api/settings/nodes',{method:'POST',user:admin,body:{id:extra.id,enabled:false}});assert.equal((await request('/api/tasks',{method:'POST',user:member,body:{...task,requestKey:randomUUID()}})).status,409);
   }finally{if(release)release();await app.close();await rm(dir,{recursive:true,force:true});}
 });

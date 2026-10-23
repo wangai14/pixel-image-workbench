@@ -5,6 +5,10 @@ import { existsSync } from 'node:fs';
 import { Script } from 'node:vm';
 import { JSDOM,VirtualConsole } from 'jsdom';
 import { IDBFactory } from 'fake-indexeddb';
+import {samplePromptPlan} from './fixtures/prompt-plan.mjs';
+import {suiteFixture} from './fixtures/suite-plan.mjs';
+import {hookFixture,hookExample} from './fixtures/hook-plan.mjs';
+import {compilePromptPlan} from '../lib/prompt-plan.mjs';
 
 const artifactsReady=['pixelforge.html','pixelforge.js','pf-actions.js'].every(f=>existsSync(new URL('../public/'+f,import.meta.url)));
 // Built from the third-party original page, which is not distributable; skip when it is absent.
@@ -15,12 +19,16 @@ if(!artifactsReady)console.log('[skip] public/pixelforge.html is missing; run np
 const uiTest=(name,fn)=>test(name,{skip:artifactsReady?false:'requires npm run build:original'},fn);
 
 const tick=()=>new Promise(r=>setTimeout(r,15));
-async function page({preview=true,admin=false,defaultModel='my-image-model',imageModels=[defaultModel],preference=''}={}){
+async function page({preview=true,admin=false,defaultModel='my-image-model',imageModels=[defaultModel],preference='',defaultPreference='',platformPreference='',languagePreference='',goalPreference=''}={}){
   const errors=[],requests=[];
   const vc=new VirtualConsole();vc.on('jsdomError',e=>errors.push(e.message));vc.on('error',(...args)=>errors.push(args.join(' ')));
   const dom=new JSDOM(html,{url:'http://127.0.0.1:4187/'+(preview?'preview':''),runScripts:'outside-only',pretendToBeVisual:true,virtualConsole:vc});
   const w=dom.window;
   if(preference)w.localStorage.setItem('pf_team_model_choice',preference);
+  if(defaultPreference)w.localStorage.setItem('pf_team_model_default',defaultPreference);
+  if(platformPreference)w.localStorage.setItem('pf_target_platform:test-admin',platformPreference);
+  if(languagePreference)w.localStorage.setItem('pf_output_language:test-admin',languagePreference);
+  if(goalPreference)w.localStorage.setItem('pf_creative_goal:test-admin',goalPreference);
   w.indexedDB=new IDBFactory();
   w.HTMLCanvasElement.prototype.getContext=function(){return new Proxy({canvas:this,getImageData:()=>({data:new Uint8ClampedArray(4)}),measureText:()=>({width:20})},{get:(obj,key)=>obj[key]||(()=>{})});};
   w.HTMLCanvasElement.prototype.toDataURL=()=>'';w.scrollTo=()=>{};w.matchMedia=()=>({matches:false,addEventListener(){}});w.ResizeObserver=class{observe(){}disconnect(){}};
@@ -31,10 +39,409 @@ async function page({preview=true,admin=false,defaultModel='my-image-model',imag
     const data=String(url)==='/api/settings'?{teamName:'测试团队',baseUrl:'https://example.test/v1',model:defaultModel,imageModels,textModel:'',hasKey:true,editEnabled:true}:state;
     return {ok:true,status:200,json:async()=>data};
   };
-  for(const file of ['pixelforge.js','pf-actions.js','pf-team.js'])new Script(readFileSync(new URL('../public/'+file,import.meta.url),'utf8'),{filename:file}).runInContext(dom.getInternalVMContext());
+  for(const file of ['pixelforge.js','pf-actions.js','pf-team.js','pf-goals.js'])new Script(readFileSync(new URL('../public/'+file,import.meta.url),'utf8'),{filename:file}).runInContext(dom.getInternalVMContext());
   await tick();
   return {dom,w,errors,requests,run:code=>new Script(code).runInContext(dom.getInternalVMContext())};
 }
+
+uiTest('member deletion confirms the target, protects self and restores controls after errors',async()=>{
+  const p=await page({preview:false,admin:true});
+  try{
+    const doc=p.w.document,deletedName='成员 "一" <测试>';
+    let members=[{id:'test-admin',name:'Admin',email:'admin@example.test',role:'admin',disabled:false},{id:'member-one',name:deletedName,email:'one@example.test',role:'member',disabled:false},{id:'member-two',name:'已停用成员',email:'two@example.test',role:'member',disabled:true}];
+    let approved=false,finishDelete,failDelete=false;const deletes=[],confirmations=[];
+    p.w.confirm=message=>{confirmations.push(message);return approved;};
+    p.w.fetch=async(url,options={})=>{
+      if(url==='/api/members'&&(!options.method||options.method==='GET'))return {ok:true,json:async()=>({members})};
+      if(options.method==='DELETE'){
+        deletes.push({url,options});
+        if(failDelete)return {ok:false,status:409,json:async()=>({error:'删除失败，请重试'})};
+        return new Promise(resolve=>finishDelete=()=>{members=members.filter(member=>'/api/members/'+member.id!==url);resolve({ok:true,json:async()=>({ok:true})});});
+      }
+      throw new Error('Unexpected member request');
+    };
+    await p.w.pfShowMembers();
+    assert.equal(doc.querySelectorAll('[data-member-delete]').length,2);
+    assert.equal(doc.querySelector('[data-member-delete="test-admin"]'),null);
+    const button=doc.querySelector('[data-member-delete="member-one"]');assert.ok(button);
+    assert.equal(button.dataset.memberName,deletedName);
+    button.click();await tick();assert.equal(deletes.length,0);assert.equal(button.disabled,false);
+    assert.ok(confirmations[0].includes(deletedName));assert.match(confirmations[0],/素材.*保留/);
+    approved=true;button.click();await tick();
+    assert.equal(deletes.length,1);assert.equal(deletes[0].url,'/api/members/member-one');assert.equal(deletes[0].options.headers['X-CSRF-Token'],'test-csrf');
+    assert.equal(button.disabled,true);assert.equal(doc.querySelector('[data-member-id="member-one"]').disabled,true);
+    button.click();await tick();assert.equal(deletes.length,1);
+    finishDelete();await tick();assert.equal(doc.querySelector('[data-member-delete="member-one"]'),null);
+    assert.ok(doc.querySelector('[data-member-delete="member-two"]'));
+    failDelete=true;const second=doc.querySelector('[data-member-delete="member-two"]');second.click();await tick();
+    assert.equal(deletes.length,2);assert.equal(second.disabled,false);assert.equal(doc.querySelector('[data-member-id="member-two"]').disabled,false);
+    assert.match(doc.body.textContent,/删除失败，请重试/);assert.deepEqual(p.errors,[]);
+  }finally{p.dom.window.close();}
+});
+
+uiTest('the reference ratio menu defaults to portrait and submits each displayed ratio with its mapped pixels',async()=>{
+  const p=await page({preview:false,admin:true,defaultModel:'gpt-image-2.5-sunburst',imageModels:['gpt-image-2.5-sunburst','gemini-3.1-flash-image']});
+  try{
+    const doc=p.w.document,trigger=doc.getElementById('ratioPickerTrigger'),menu=doc.getElementById('ratioPickerDropdown');
+    const choices=[['1:1','1:1 正方形','1024x1024'],['2:3','2:3 竖版','768x1152'],['3:2','3:2 横版','1152x768'],['3:4','3:4 竖版','768x1024'],['4:3','4:3 横版','1024x768'],['4:5','4:5 竖版','1024x1280'],['5:4','5:4 横版','1280x1024'],['9:16','9:16 手机竖版','720x1280'],['16:9','16:9 宽屏','1280x720'],['21:9','21:9 超宽屏','1344x576']];
+    assert.equal(doc.getElementById('ratio').value,'3:4');assert.equal(doc.getElementById('ratioPickerName').textContent,'3:4 竖版');
+    assert.equal(menu.parentElement,doc.body);assert.equal(menu.hidden,true);
+    assert.deepEqual([...menu.querySelectorAll('[role="option"]')].map(option=>[option.dataset.value,option.textContent.trim()]),choices.map(([value,label])=>[value,label]));
+    doc.getElementById('prompt').value='保留商品外观';
+    const submissions=[];
+    p.w.pfApi=async(url,options={})=>{if(url==='/api/tasks'){submissions.push(options.body);return {id:'ratio-test'};}return {task:{status:'completed',result_ids:['result'],model:'gpt-image-2.5-sunburst'}};};
+    p.w.fetchImageAsDataUrl=async()=> 'data:image/png;base64,AAAA';p.w.getBase64ImageDimensions=async()=>({width:1024,height:1024});
+    for(const [ratio,label,size] of choices){
+      trigger.click();assert.equal(menu.hidden,false);menu.querySelector('[data-value="'+ratio+'"]').click();
+      assert.equal(menu.hidden,true);assert.equal(trigger.getAttribute('aria-expanded'),'false');assert.equal(doc.getElementById('ratioPickerName').textContent,label);
+      const task=p.w.buildQueueTask();assert.equal(task.payload.aspect_ratio,ratio);assert.equal(task.payload.finalSize,size);
+      const result=await p.w.postGenerateImage(task.payload,'','',{controllers:new Set()});assert.equal(result.ok,true);
+      assert.equal(submissions.at(-1).aspectRatio,ratio);assert.equal(submissions.at(-1).size,size);assert.equal(submissions.at(-1).resolution,'1K');
+    }
+    doc.querySelector('#modelPickerDropdown [data-base-value="gemini-3.1-flash-image"]').click();
+    assert.equal(doc.getElementById('ratio').value,'21:9');assert.equal(menu.querySelectorAll('[role="option"]').length,10);
+    doc.getElementById('countPicker')._setValue('2');assert.equal(doc.getElementById('countSelect').value,'2');assert.equal(doc.getElementById('ratio').value,'21:9');
+    assert.deepEqual(p.errors,[]);
+  }finally{p.dom.window.close();}
+});
+
+uiTest('the ratio popup stays within the viewport and supports grid keyboard navigation and dismissal',async()=>{
+  const p=await page();
+  try{
+    const doc=p.w.document,trigger=doc.getElementById('ratioPickerTrigger'),menu=doc.getElementById('ratioPickerDropdown');
+    Object.defineProperty(p.w,'innerWidth',{value:390,configurable:true});Object.defineProperty(p.w,'innerHeight',{value:640,configurable:true});
+    trigger.getBoundingClientRect=()=>({left:300,right:380,top:580,bottom:616,width:80,height:36});
+    const key=(target,value)=>target.dispatchEvent(new p.w.KeyboardEvent('keydown',{key:value,bubbles:true,cancelable:true}));
+    trigger.focus();key(trigger,'ArrowDown');assert.equal(menu.hidden,false);assert.equal(trigger.getAttribute('aria-expanded'),'true');
+    assert.equal(doc.activeElement.dataset.value,'3:4');
+    assert.ok(parseFloat(menu.style.left)>=12);assert.ok(parseFloat(menu.style.left)+parseFloat(menu.style.width)<=378);assert.ok(parseFloat(menu.style.top)<580);
+    key(doc.activeElement,'Home');assert.equal(doc.activeElement.dataset.value,'1:1');
+    key(doc.activeElement,'ArrowRight');assert.equal(doc.activeElement.dataset.value,'2:3');
+    key(doc.activeElement,'ArrowDown');assert.equal(doc.activeElement.dataset.value,'3:4');
+    key(doc.activeElement,'ArrowLeft');assert.equal(doc.activeElement.dataset.value,'3:2');
+    key(doc.activeElement,'Enter');assert.equal(doc.getElementById('ratio').value,'3:2');assert.equal(menu.hidden,true);assert.equal(doc.activeElement,trigger);
+    trigger.click();key(menu,'Escape');assert.equal(menu.hidden,true);assert.equal(doc.activeElement,trigger);
+    trigger.click();doc.body.click();assert.equal(menu.hidden,true);
+    trigger.click();doc.getElementById('countPickerTrigger').click();assert.equal(menu.hidden,true);
+    trigger.click();p.w.dispatchEvent(new p.w.Event('resize'));assert.equal(menu.hidden,true);
+    trigger.click();doc.querySelector('.left-panel-scroll').dispatchEvent(new p.w.Event('scroll'));assert.equal(menu.hidden,true);
+    assert.deepEqual(p.errors,[]);
+  }finally{p.dom.window.close();}
+});
+
+uiTest('target platform choices persist per account and stay pinned to normal and batch task payloads',async()=>{
+  const p=await page({preview:false,admin:true});let saved;
+  try{
+    const doc=p.w.document,trigger=doc.getElementById('pfPlatformPickerTrigger'),menu=doc.getElementById('pfPlatformPickerDropdown');
+    assert.ok(trigger);assert.equal(doc.getElementById('targetPlatform').value,'auto');
+    assert.deepEqual([...menu.querySelectorAll('[role="option"] span:last-child')].map(node=>node.textContent),['智能匹配','1688','阿里国际站','淘宝','天猫','拼多多','京东','抖音','亚马逊','TEMU','eBay','SHEIN','Shopee','Lazada','TikTok','Ozon','速卖通','独立站','美客多','小红书','快手']);
+    trigger.click();menu.querySelector('[data-value="amazon"]').click();assert.equal(doc.getElementById('pfPlatformPickerName').textContent,'亚马逊');assert.equal(menu.hidden,true);
+    const source='保留原来的日文与商品外观';doc.getElementById('prompt').value=source;
+    const task=p.w.buildQueueTask();assert.equal(task.payload.target_platform,'amazon');assert.equal(doc.getElementById('ratio').value,'3:4');assert.equal(doc.getElementById('prompt').value,source);
+    trigger.click();menu.querySelector('[data-value="tiktok"]').click();assert.equal(task.payload.target_platform,'amazon');
+    const submissions=[];p.w.pfApi=async(url,options={})=>{if(url==='/api/tasks'){submissions.push(options.body);return {id:'platform-test'};}return {task:{status:'completed',result_ids:['result'],model:'my-image-model'}};};
+    p.w.fetchImageAsDataUrl=async()=> 'data:image/png;base64,AAAA';p.w.getBase64ImageDimensions=async()=>({width:768,height:1024});
+    assert.equal((await p.w.postGenerateImage(task.payload,'','',{controllers:new Set()})).ok,true);assert.equal(submissions[0].targetPlatform,'amazon');
+    p.w.processGenerationQueue=()=>{};p.run("currentMode='batch_image';batchReferenceImages=['data:image/png;base64,AAAA','data:image/png;base64,BBBB'];fixedReferenceImages=[];");
+    p.w.enqueueBatchTasks();await tick();
+    assert.deepEqual(Array.from(p.run('generationQueue.map(task=>task.payload.target_platform)')),['tiktok','tiktok']);
+    saved=p.w.localStorage.getItem('pf_target_platform:test-admin');assert.equal(saved,'tiktok');
+    p.w.pfSyncState({user:{id:'another-member',name:'Member',role:'member'}});assert.equal(doc.getElementById('targetPlatform').value,'auto');
+    assert.deepEqual(p.errors,[]);
+  }finally{p.dom.window.close();}
+  const restored=await page({preview:false,admin:true,platformPreference:saved});try{assert.equal(restored.w.document.getElementById('targetPlatform').value,'tiktok');}finally{restored.dom.window.close();}
+});
+
+uiTest('platform changes reach prompt optimization and invalidate a stale comparison without changing the source',async()=>{
+  const p=await page({preview:false,admin:true,platformPreference:'not-a-real-platform'});
+  try{
+    const doc=p.w.document,trigger=doc.getElementById('pfPlatformPickerTrigger'),menu=doc.getElementById('pfPlatformPickerDropdown');
+    assert.equal(doc.getElementById('targetPlatform').value,'auto');
+    trigger.click();menu.querySelector('[data-value="independent"]').click();
+    p.run("pfTeamState.textModel='text-model'");const input=doc.getElementById('prompt');input.value='只替换产品，不改变模特和日文';let sent;
+    p.w.fetch=async(_url,options)=>{sent=JSON.parse(options.body);return {ok:true,json:async()=>({prompt:'保留产品、模特及已有日文。'})};};
+    doc.getElementById('pfPromptOptimizeBtn').click();await tick();assert.equal(sent.context.targetPlatform,'independent');assert.equal(sent.prompt,input.value);
+    doc.getElementById('pfPlatformPicker')._setValue('amazon');doc.querySelector('[data-team-action="prompt-apply"]').click();
+    assert.equal(input.value,'只替换产品，不改变模特和日文');assert.match(doc.getElementById('pfPromptStatus').textContent,/已修改|变化/);
+    p.w.pfCloseTeam();trigger.focus();trigger.dispatchEvent(new p.w.KeyboardEvent('keydown',{key:'ArrowDown',bubbles:true,cancelable:true}));
+    assert.equal(menu.style.gridTemplateColumns,'repeat(5, minmax(0, 1fr))');
+    doc.activeElement.dispatchEvent(new p.w.KeyboardEvent('keydown',{key:'Home',bubbles:true,cancelable:true}));
+    doc.activeElement.dispatchEvent(new p.w.KeyboardEvent('keydown',{key:'ArrowDown',bubbles:true,cancelable:true}));assert.equal(doc.activeElement.dataset.value,'pinduoduo');
+    doc.activeElement.dispatchEvent(new p.w.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));assert.equal(menu.hidden,true);assert.deepEqual(p.errors,[]);
+  }finally{p.dom.window.close();}
+});
+
+uiTest('sixteen language options persist per account and remain pinned to normal and batch tasks',async()=>{
+  const p=await page({preview:false,admin:true,languagePreference:'invalid'});let saved;
+  try{
+    const doc=p.w.document,trigger=doc.getElementById('pfLanguagePickerTrigger'),menu=doc.getElementById('pfLanguagePickerDropdown');
+    assert.equal(doc.getElementById('outputLanguage').value,'ja');assert.equal(doc.getElementById('pfLanguagePickerName').textContent,'日语');
+    assert.deepEqual([...menu.querySelectorAll('[role="option"]>span:last-child')].map(node=>node.textContent),['简体中文','繁体中文','英语','日语','韩语','德语','法语','阿拉伯语','俄语','泰语','印尼语','越南语','马来语','西班牙语','葡萄牙语','巴西葡萄牙语']);
+    assert.equal(menu.querySelectorAll('.pf-language-flag svg').length,16);
+    trigger.click();assert.equal(menu.style.gridTemplateColumns,'repeat(4, minmax(0, 1fr))');menu.querySelector('[data-value="pt-BR"]').click();
+    doc.getElementById('prompt').value='只换装，不加文字';const task=p.w.buildQueueTask();assert.equal(task.payload.output_language,'pt-BR');
+    doc.getElementById('pfLanguagePicker')._setValue('en');assert.equal(task.payload.output_language,'pt-BR');
+    const submissions=[];p.w.pfApi=async(url,options={})=>{if(url==='/api/tasks'){submissions.push(options.body);return {id:'language-test'};}return {task:{status:'completed',result_ids:['result'],model:'my-image-model'}};};
+    p.w.fetchImageAsDataUrl=async()=> 'data:image/png;base64,AAAA';p.w.getBase64ImageDimensions=async()=>({width:768,height:1024});
+    assert.equal((await p.w.postGenerateImage(task.payload,'','',{controllers:new Set()})).ok,true);assert.equal(submissions[0].outputLanguage,'pt-BR');
+    p.w.processGenerationQueue=()=>{};p.run("currentMode='batch_image';batchReferenceImages=['data:image/png;base64,AAAA','data:image/png;base64,BBBB'];fixedReferenceImages=[];");p.w.enqueueBatchTasks();await tick();
+    doc.getElementById('pfLanguagePicker')._setValue('ar');assert.deepEqual(Array.from(p.run('generationQueue.map(task=>task.payload.output_language)')),['en','en']);
+    saved=p.w.localStorage.getItem('pf_output_language:test-admin');assert.equal(saved,'ar');
+    p.w.pfSyncState({user:{id:'other-user',name:'Member',role:'member'}});assert.equal(doc.getElementById('outputLanguage').value,'ja');
+    p.w.pfSyncState({user:{id:'test-admin',name:'Admin',role:'admin'}});assert.equal(doc.getElementById('outputLanguage').value,'ar');
+    p.w.pfApi=async()=>({tasks:[{id:'stored',status:'completed',prompt:'只换装',owner_name:'Admin',model:'my-image-model',size:'768x1024',target_platform:'independent',output_language:'pt-BR',result_ids:[]}]});
+    await p.w.pfShowTasks();assert.match(doc.getElementById('pfTeamBody').textContent,/语言要求：巴西葡萄牙语/);assert.match(doc.getElementById('pfTeamBody').textContent,/目标平台：独立站/);assert.deepEqual(p.errors,[]);
+  }finally{p.dom.window.close();}
+  const restored=await page({preview:false,admin:true,languagePreference:saved});try{assert.equal(restored.w.document.getElementById('outputLanguage').value,'ar');}finally{restored.dom.window.close();}
+});
+
+uiTest('language keyboard selection reaches optimization, prevents stale adoption and fits a narrow viewport',async()=>{
+  const p=await page({preview:false,admin:true});
+  try{
+    const doc=p.w.document,trigger=doc.getElementById('pfLanguagePickerTrigger'),menu=doc.getElementById('pfLanguagePickerDropdown');
+    const key=(target,value)=>target.dispatchEvent(new p.w.KeyboardEvent('keydown',{key:value,bubbles:true,cancelable:true}));
+    trigger.focus();key(trigger,'ArrowDown');assert.equal(doc.activeElement.dataset.value,'ja');key(doc.activeElement,'ArrowDown');assert.equal(doc.activeElement.dataset.value,'ar');key(doc.activeElement,'Enter');assert.equal(doc.getElementById('outputLanguage').value,'ar');assert.equal(menu.hidden,true);
+    p.run("pfTeamState.textModel='text-model'");const input=doc.getElementById('prompt');input.value='商品广告，增加一条真实卖点的短标题';let sent;
+    p.w.fetch=async(_url,options)=>{sent=JSON.parse(options.body);return {ok:true,json:async()=>({prompt:'保留商品外观，清晰展示商品与短标题。'})};};
+    doc.getElementById('pfPromptOptimizeBtn').click();await tick();assert.equal(sent.context.outputLanguage,'ar');
+    doc.getElementById('pfLanguagePicker')._setValue('ja');doc.querySelector('[data-team-action="prompt-apply"]').click();assert.equal(input.value,sent.prompt);assert.match(doc.getElementById('pfPromptStatus').textContent,/已修改|变化/);p.w.pfCloseTeam();
+    Object.defineProperty(p.w,'innerWidth',{value:390,configurable:true});Object.defineProperty(p.w,'innerHeight',{value:640,configurable:true});
+    trigger.getBoundingClientRect=()=>({left:220,right:380,top:580,bottom:616,width:160,height:36});trigger.click();
+    assert.equal(menu.style.gridTemplateColumns,'repeat(2, minmax(0, 1fr))');assert.ok(parseFloat(menu.style.left)>=12);assert.ok(parseFloat(menu.style.left)+parseFloat(menu.style.width)<=378);assert.ok(parseFloat(menu.style.top)<580);
+    key(menu,'Escape');assert.equal(doc.activeElement,trigger);assert.equal(menu.hidden,true);
+    trigger.click();doc.getElementById('pfPlatformPickerTrigger').click();assert.equal(menu.hidden,true);assert.deepEqual(p.errors,[]);
+  }finally{p.dom.window.close();}
+});
+
+uiTest('AI writing analyzes uploaded images with empty text, previews editable results and supports adopt and undo',async()=>{
+  const p=await page({preview:false,admin:true});
+  try{
+    const doc=p.w.document,input=doc.getElementById('prompt'),button=doc.getElementById('pfPromptWriteBtn');
+    assert.ok(button);assert.match(input.placeholder,/AI 帮写/);assert.equal(button.closest('.prompt-area'),input.closest('.prompt-area'));
+    button.click();await tick();assert.match(doc.getElementById('pfPromptStatus').textContent,/先上传参考图片/);
+    p.run("referenceImages=['data:image/png;base64,AAAA'];pfTeamState.textModel='vision-model'");p.w.pfReferenceId=async()=> 'uploaded-reference';let sent;
+    p.w.fetch=async(url,options)=>{sent={url,...JSON.parse(options.body)};return {ok:true,json:async()=>({plan:samplePromptPlan(),prompt:'以参考图为准保留产品外观，完整展示产品，不增加文字。',referenceImagesAnalyzed:true,analyzedImageCount:1})};};
+    button.click();await tick();assert.equal(sent.url,'/api/prompt-write');assert.equal(sent.prompt,'');assert.deepEqual(sent.references,[{id:'uploaded-reference',role:'reference'}]);assert.equal(sent.context.outputLanguage,'ja');
+    assert.equal(input.value,'');assert.match(doc.getElementById('pfTeamTitle').textContent,/AI 帮写/);assert.equal(doc.querySelectorAll('.pf-prompt-refstrip img').length,1);
+    const edited='以参考图为准，只将背景换成米白色，不改变产品，不加文字。';doc.getElementById('pfOptimizedPrompt').value=edited;doc.querySelector('[data-team-action="prompt-apply"]').click();assert.equal(input.value,edited);
+    doc.getElementById('pfPromptUndoBtn').click();assert.equal(input.value,'');assert.equal(button.disabled,false);assert.deepEqual(p.errors,[]);
+  }finally{p.dom.window.close();}
+});
+
+uiTest('batch AI writing separates product references from the first model and discloses sampling without touching the queue',async()=>{
+  const p=await page({preview:false,admin:true});
+  try{
+    const doc=p.w.document;p.run("currentMode='batch_image';pfTeamState.textModel='vision-model';fixedReferenceImages=Array.from({length:15},(_,i)=>'data:image/png;base64,product'+i);batchReferenceImages=['data:image/png;base64,target-first','data:image/png;base64,target-second'];");
+    const resolved=[];p.w.pfReferenceId=async source=>{resolved.push(source);return 'image-'+resolved.length;};let sent;
+    p.w.fetch=async(_url,options)=>{sent=JSON.parse(options.body);return {ok:true,json:async()=>({plan:samplePromptPlan(),prompt:'以固定产品图为商品依据，逐张替换模特身上的同类服装，保留各模特身份和场景。',referenceImagesAnalyzed:true})};};
+    doc.getElementById('pfPromptWriteBtn').click();await tick();assert.equal(sent.references.length,12);assert.equal(sent.references.filter(ref=>ref.role==='product').length,11);assert.equal(sent.references.at(-1).role,'target');
+    assert.equal(resolved.at(-1),'data:image/png;base64,target-first');assert.ok(!resolved.includes('data:image/png;base64,target-second'));
+    assert.equal(sent.context.fixedReferenceCount,15);assert.equal(sent.context.batchImageCount,2);assert.match(doc.getElementById('pfTeamBody').textContent,/仅分析前 11 张/);assert.match(doc.getElementById('pfTeamBody').textContent,/仍使用全部/);
+    assert.equal(p.run('fixedReferenceImages.length'),15);assert.equal(p.run('batchReferenceImages.length'),2);assert.equal(p.run('generationQueue.length'),0);assert.deepEqual(p.errors,[]);
+  }finally{p.dom.window.close();}
+});
+
+uiTest('AI writing discards stale images even when the image count is unchanged and preserves later edits',async()=>{
+  const p=await page({preview:false,admin:true});
+  try{
+    const doc=p.w.document;p.run("pfTeamState.textModel='vision-model';referenceImages=['data:image/png;base64,first']");p.w.pfReferenceId=async()=> 'image';let resolve;
+    p.w.fetch=async()=>new Promise(r=>{resolve=r;});const pending=p.w.pfWritePrompt();await tick();assert.equal(doc.getElementById('pfPromptOptimizeBtn').disabled,true);
+    p.run("referenceImages=['data:image/png;base64,replaced']");resolve({ok:true,json:async()=>({prompt:'基于旧图的提示词',referenceImagesAnalyzed:true})});await pending;
+    assert.equal(doc.getElementById('pfOptimizedPrompt'),null);assert.match(doc.getElementById('pfPromptStatus').textContent,/参考图片.*已修改/);
+    p.w.fetch=async()=>({ok:true,json:async()=>({plan:samplePromptPlan(),prompt:'基于新图的提示词',referenceImagesAnalyzed:true})});await p.w.pfWritePrompt();assert.ok(doc.getElementById('pfOptimizedPrompt'));
+    p.run("referenceImages=['data:image/png;base64,third']");doc.querySelector('[data-team-action="prompt-apply"]').click();assert.equal(doc.getElementById('prompt').value,'');assert.match(doc.getElementById('pfPromptStatus').textContent,/参考图片.*已修改/);assert.deepEqual(p.errors,[]);
+  }finally{p.dom.window.close();}
+});
+
+uiTest('AI writing errors, cancellation during upload and late responses never replace the source',async()=>{
+  const p=await page({preview:false,admin:true});
+  try{
+    const doc=p.w.document,input=doc.getElementById('prompt');input.value='只更换背景';p.run("pfTeamState.textModel='vision-model';referenceImages=['data:image/png;base64,first']");
+    p.w.pfReferenceId=async()=>new Promise(()=>{});let pending=p.w.pfWritePrompt();await tick();doc.getElementById('pfPromptCancelBtn').click();await pending;
+    assert.match(doc.getElementById('pfPromptStatus').textContent,/停止等待/);assert.equal(doc.getElementById('pfPromptWriteBtn').disabled,false);
+    p.w.pfReferenceId=async()=> 'image';p.w.fetch=async()=>({ok:false,status:502,json:async()=>({error:'AI 帮写失败：当前模型不支持图片理解'})});await p.w.pfWritePrompt();assert.match(doc.getElementById('pfPromptStatus').textContent,/不支持图片理解/);assert.equal(input.value,'只更换背景');
+    let resolve;p.w.fetch=async()=>new Promise(r=>{resolve=r;});pending=p.w.pfWritePrompt();await tick();doc.getElementById('pfPromptCancelBtn').click();
+    resolve({ok:true,json:async()=>({prompt:'取消后的迟到结果',referenceImagesAnalyzed:true})});await pending;
+    assert.equal(doc.getElementById('pfOptimizedPrompt'),null);assert.equal(input.value,'只更换背景');assert.equal(doc.getElementById('pfPromptWriteBtn').disabled,false);assert.equal(doc.getElementById('pfPromptOptimizeBtn').disabled,false);assert.deepEqual(p.errors,[]);
+  }finally{p.dom.window.close();}
+});
+
+uiTest('editable planning updates the final prompt without another AI call and can be reopened after adoption',async()=>{
+  const p=await page({preview:false,admin:true});
+  try{
+    const doc=p.w.document,input=doc.getElementById('prompt');p.run("pfTeamState.textModel='vision-model';referenceImages=['data:image/png;base64,cup']");p.w.pfReferenceId=async()=> 'cup';
+    const calls=[];p.w.fetch=async(url,options)=>{
+      const body=JSON.parse(options.body);calls.push({url,body});const result=url==='/api/prompt-write'?{...compilePromptPlan(samplePromptPlan(),body.prompt,body.context),referenceImagesAnalyzed:true}:compilePromptPlan(body.plan,body.prompt,body.context);
+      return {ok:true,json:async()=>result};
+    };
+    await p.w.pfWritePrompt();assert.equal(calls[0].body.format,'plan');assert.equal(doc.querySelectorAll('.pf-plan-section').length,3);assert.ok(doc.getElementById('pfPromptPlanForm'));assert.ok(doc.querySelector('.pf-plan-modal'));
+    const background=doc.getElementById('pfPlan_design_background'),apply=doc.querySelector('[data-team-action="prompt-apply"]');background.value='  暖白背景，保留商品红色  ';background.dispatchEvent(new p.w.Event('input',{bubbles:true}));
+    assert.equal(apply.disabled,true);p.w.pfUseOptimizedPrompt();assert.equal(input.value,'');assert.match(doc.getElementById('pfPlanStatus').textContent,/先更新/);
+    await p.w.pfCompilePromptPlan();assert.equal(calls.length,2);assert.equal(calls[1].url,'/api/prompt-plan/compile');assert.match(doc.getElementById('pfOptimizedPrompt').value,/暖白背景，保留商品红色/);assert.equal(background.value,'暖白背景，保留商品红色');assert.equal(apply.disabled,false);
+    apply.click();assert.match(input.value,/暖白背景/);assert.equal(doc.getElementById('pfPromptPlanViewBtn').hidden,false);
+    doc.getElementById('pfPromptPlanViewBtn').click();assert.equal(doc.getElementById('pfPlan_design_background').value,'暖白背景，保留商品红色');assert.match(doc.getElementById('pfOptimizedPrompt').value,/暖白背景/);assert.equal(calls.length,2);
+    p.w.pfCloseTeam();doc.getElementById('pfPromptUndoBtn').click();assert.equal(input.value,'');assert.deepEqual(p.errors,[]);
+  }finally{p.dom.window.close();}
+});
+
+uiTest('replanning uses the original user brief rather than nesting the previously compiled plan as new instructions',async()=>{
+  const p=await page({preview:false,admin:true});
+  try{
+    const doc=p.w.document;p.run("pfTeamState.textModel='vision-model';referenceImages=['data:image/png;base64,cup']");p.w.pfReferenceId=async()=> 'cup';
+    const briefs=[];p.w.fetch=async(_url,options)=>{const body=JSON.parse(options.body);briefs.push(body.prompt);return {ok:true,json:async()=>({...compilePromptPlan(samplePromptPlan(),body.prompt,body.context),referenceImagesAnalyzed:true})};};
+    doc.getElementById('prompt').value='保持商品颜色，做营销主图';await p.w.pfWritePrompt();p.w.pfUseOptimizedPrompt();await p.w.pfWritePrompt();
+    assert.deepEqual(briefs,['保持商品颜色，做营销主图','保持商品颜色，做营销主图']);assert.deepEqual(p.errors,[]);
+  }finally{p.dom.window.close();}
+});
+
+uiTest('creative goals default to marketing, persist per account and reject stale plans after a goal change',async()=>{
+  const p=await page({preview:false,admin:true});
+  try{
+    const doc=p.w.document,select=doc.getElementById('pfCreativeGoal');assert.equal(select.value,'marketing');assert.equal(select.options.length,9);
+    assert.equal(p.w.pfPromptContext().creativeGoal,'marketing');
+    select.value='retouch';select.dispatchEvent(new p.w.Event('change'));assert.equal(p.w.localStorage.getItem('pf_creative_goal:test-admin'),'retouch');assert.match(doc.getElementById('pfCreativeGoalHelp').textContent,/保留商品细节/);
+    p.w.pfSyncState({user:{id:'other-account',name:'其他成员',role:'member'}});assert.equal(select.value,'marketing');
+    p.w.pfSyncState({user:{id:'test-admin',name:'测试管理员',role:'admin'}});assert.equal(select.value,'retouch');
+    p.run("pfTeamState.textModel='vision-model';referenceImages=['data:image/png;base64,cup']");p.w.pfReferenceId=async()=> 'cup';
+    p.w.fetch=async(_url,options)=>{const body=JSON.parse(options.body);return {ok:true,json:async()=>({...compilePromptPlan(samplePromptPlan(),body.prompt,body.context),referenceImagesAnalyzed:true})};};
+    await p.w.pfWritePrompt();assert.match(doc.querySelector('.pf-plan-context').textContent,/商品精修图/);
+    select.value='marketing';select.dispatchEvent(new p.w.Event('change'));p.w.pfUseOptimizedPrompt();assert.equal(doc.getElementById('prompt').value,'');assert.match(doc.getElementById('pfPromptStatus').textContent,/设置已修改/);assert.deepEqual(p.errors,[]);
+  }finally{p.dom.window.close();}
+  const saved=await page({preview:false,admin:true,goalPreference:'tryon'});try{assert.equal(saved.w.pfCurrentCreativeGoal(),'tryon');}finally{saved.dom.window.close();}
+  const invalid=await page({preview:false,admin:true,goalPreference:'invalid'});try{assert.equal(invalid.w.pfCurrentCreativeGoal(),'marketing');}finally{invalid.dom.window.close();}
+});
+
+uiTest('hook analysis stays editable and adopted Thai and exact size are pinned in queued requests',async()=>{
+  const p=await page({preview:false,admin:true});
+  try{
+    const doc=p.w.document,select=doc.getElementById('pfCreativeGoal');select.value='hook';select.dispatchEvent(new p.w.Event('change'));
+    p.run("pfTeamState.textModel='vision-model';currentMode='i2i';referenceImages=['data:image/png;base64,cream']");p.w.pfReferenceId=async()=> 'cream';doc.getElementById('prompt').value=hookExample;
+    const calls=[];p.w.fetch=async(url,options={})=>{const body=options.body?JSON.parse(options.body):undefined;calls.push({url,body});let data;
+      if(url==='/api/prompt-write')data={...compilePromptPlan(hookFixture(),body.prompt,body.context),referenceImagesAnalyzed:true};
+      else if(url==='/api/prompt-plan/compile')data={...compilePromptPlan(body.plan,body.prompt,body.context),usesAI:false};
+      else if(url==='/api/tasks')data={id:'hook-task'};
+      else if(url==='/api/tasks/hook-task')data={task:{model:'my-image-model',status:'completed',result_ids:['hook-image']}};
+      else throw new Error('Unexpected '+url);
+      return {ok:true,json:async()=>data};
+    };
+    assert.match(doc.getElementById('pfPromptOptimizeBtn').textContent,/噱头图优化/);doc.getElementById('pfPromptOptimizeBtn').click();await tick();assert.equal(calls[0].url,'/api/prompt-write');
+    assert.equal(doc.getElementById('pfPlan_hook_language').value,'th');assert.equal(doc.getElementById('pfPlan_hook_requestedSize').value,'750x1000');assert.equal(p.w.pfPlanDirty(),false);
+    assert.match(doc.querySelector('.pf-plan-context').textContent,/泰语/);assert.match(doc.querySelector('.pf-plan-context').textContent,/750x1000/);
+    const hook=doc.getElementById('pfPlan_hook_mainHook');hook.value='一个更清楚的使用场景噱头';hook.dispatchEvent(new p.w.Event('input',{bubbles:true}));assert.equal(p.w.pfPlanDirty(),true);
+    await p.w.pfCompilePromptPlan();assert.equal(calls.filter(c=>c.url==='/api/prompt-write').length,1);assert.match(doc.getElementById('pfOptimizedPrompt').value,/一个更清楚的使用场景噱头/);
+    p.w.pfUseOptimizedPrompt();assert.match(doc.getElementById('pfHookSettings').textContent,/泰语.*750x1000/);
+    assert.equal(p.w.pfCurrentOutputLanguage(),'ja');const task=p.w.buildQueueTask();assert.equal(task.payload.output_language,'th');assert.equal(task.payload.finalSize,'750x1000');assert.equal(task.payload.width,750);assert.equal(task.payload.height,1000);
+    p.w.fetchImageAsDataUrl=async()=> 'data:image/png;base64,ok';p.w.getBase64ImageDimensions=async()=>({width:1086,height:1448});await p.w.pfGenerateImage(task.payload);
+    const sent=calls.find(c=>c.url==='/api/tasks').body;assert.equal(sent.outputLanguage,'th');assert.equal(sent.size,'750x1000');assert.deepEqual(sent.referenceIds,['cream']);
+    p.w.pfShowPromptPlan();assert.equal(doc.getElementById('pfPlan_hook_mainHook').value,'一个更清楚的使用场景噱头');p.w.pfCloseTeam();
+    doc.getElementById('prompt').value+='\n手动修改';doc.getElementById('prompt').dispatchEvent(new p.w.Event('input',{bubbles:true}));assert.equal(p.w.buildQueueTask().payload.output_language,'ja');assert.match(doc.getElementById('pfHookSettings').textContent,/已过期/);
+    p.w.pfSyncState({user:{id:'other-user',name:'Other',role:'member'}});assert.equal(p.w.pfHookAdoption,null);assert.deepEqual(p.errors,[]);
+  }finally{p.dom.window.close();}
+});
+
+uiTest('creative suboptions persist per account, follow the selected goal and reject missing source data before uploading',async()=>{
+  const p=await page({preview:false,admin:true});
+  try{
+    const doc=p.w.document,goal=doc.getElementById('pfCreativeGoal');
+    const choose=(key,value)=>{const el=doc.getElementById('pfGoal_'+key);el.value=value;el.dispatchEvent(new p.w.Event('change',{bubbles:true}));};
+    const setGoal=value=>{goal.value=value;goal.dispatchEvent(new p.w.Event('change'));};
+    setGoal('tryon');choose('pose','walk');choose('scene','park');choose('modelType','female');
+    assert.equal(p.w.pfPromptContext().goalOptions.pose,'walk');assert.equal(p.w.pfPromptContext().goalOptions.scene,'park');
+    p.w.pfSyncState({user:{id:'other-account',name:'Other',role:'member'}});setGoal('tryon');assert.equal(doc.getElementById('pfGoal_pose').value,'auto');
+    p.w.pfSyncState({user:{id:'test-admin',name:'Admin',role:'admin'}});assert.equal(doc.getElementById('pfGoal_pose').value,'walk');
+    p.run("pfTeamState.textModel='vision-model';referenceImages=['data:image/png;base64,cup']");let uploads=0,requests=0;p.w.pfReferenceId=async()=>{uploads++;return 'cup';};p.w.fetch=async()=>{requests++;throw new Error('must validate first');};
+    for(const value of ['size','colors']){setGoal(value);await p.w.pfWritePrompt();assert.equal(uploads,0);assert.equal(requests,0);assert.equal(doc.getElementById('pfPromptStatus').dataset.tone,'warning');}
+    setGoal('marketing');choose('marketingStyle','promotion');await p.w.pfWritePrompt();assert.equal(uploads,0);assert.match(doc.getElementById('pfPromptStatus').textContent,/价格或优惠/);
+    setGoal('suite');p.run("currentMode='batch_image';fixedReferenceImages=['product'];batchReferenceImages=['model']");await p.w.pfWritePrompt();assert.equal(uploads,0);assert.match(doc.getElementById('pfPromptStatus').textContent,/批量换装/);
+    assert.deepEqual(p.errors,[]);
+  }finally{p.dom.window.close();}
+});
+
+uiTest('suite editing compiles each shot without AI, adopts separately and submits all tasks once across a lost acknowledgement',async()=>{
+  const p=await page({preview:false,admin:true});
+  try{
+    const doc=p.w.document,goal=doc.getElementById('pfCreativeGoal');goal.value='suite';goal.dispatchEvent(new p.w.Event('change'));
+    const count=doc.getElementById('pfGoal_suiteCount');count.value='3';count.dispatchEvent(new p.w.Event('change',{bubbles:true}));
+    p.run("pfTeamState.textModel='vision-model';currentMode='i2i';referenceImages=['data:image/png;base64,red','data:image/png;base64,white','data:image/png;base64,black'];processGenerationQueue=function(){};");
+    p.w.pfReferenceId=async source=>'ref-'+source.split(',')[1];const calls=[];let lost=true,ai=0;
+    p.w.fetch=async(url,options={})=>{
+      const body=options.body?JSON.parse(options.body):undefined;calls.push({url,body});let data;
+      if(url==='/api/prompt-write'){ai++;data={...compilePromptPlan(suiteFixture(),body.prompt,body.context),referenceImagesAnalyzed:true};}
+      else if(url==='/api/prompt-plan/compile')data={...compilePromptPlan(body.plan,body.prompt,body.context),usesAI:false};
+      else if(url==='/api/tasks/suite'){if(lost){lost=false;throw new Error('ack lost');}data={tasks:body.prompts.map((item,index)=>({id:'server-'+index,name:item.name})),count:3,alreadySubmitted:true};}
+      else if(url.startsWith('/api/tasks/'))data=options.method==='POST'?{ok:true}:{task:{status:'completed',model:'my-image-model',result_ids:['result-1']}};
+      else throw new Error('Unexpected request '+url);
+      return {ok:true,json:async()=>data};
+    };
+    await p.w.pfWritePrompt();assert.equal(ai,1);assert.equal(doc.querySelectorAll('[data-suite-prompt]').length,3);assert.match(doc.getElementById('pfTeamTitle').textContent,/套图/);
+    const bg=doc.getElementById('pfPlan_design_background');bg.value='改为暖白背景';bg.dispatchEvent(new p.w.Event('input',{bubbles:true}));
+    p.w.pfUseOptimizedPrompt();assert.equal(doc.getElementById('prompt').value,'');assert.match(doc.getElementById('pfPlanStatus').textContent,/先更新/);
+    await p.w.pfCompilePromptPlan();assert.equal(ai,1);for(const el of doc.querySelectorAll('[data-suite-prompt]'))assert.match(el.value,/改为暖白背景/);
+    doc.getElementById('pfSuitePrompt_1').value+='\n保留杯耳细节。';doc.getElementById('pfSuitePrompt_1').dispatchEvent(new p.w.Event('input',{bubbles:true}));
+    p.w.pfUseOptimizedPrompt();assert.match(doc.getElementById('prompt').value,/3 张/);assert.ok(p.w.pfSuiteMatches(p.w.pfSuiteReady));
+    await p.w.pfGenerateSuite();assert.match(doc.getElementById('pfPromptStatus').textContent,/结果待确认/);assert.equal(p.run('generationQueue.length'),0);
+    await p.w.pfGenerateSuite();const submits=calls.filter(call=>call.url==='/api/tasks/suite');assert.equal(submits.length,2);assert.deepEqual(submits[0].body,submits[1].body);
+    assert.equal(submits[0].body.prompts.length,3);assert.equal(new Set(submits[0].body.prompts.map(item=>item.prompt)).size,3);assert.equal(submits[0].body.model,'my-image-model');assert.equal(submits[0].body.outputLanguage,'ja');assert.equal(submits[0].body.referenceIds.length,3);
+    assert.equal(p.run('generationQueue.length'),3);assert.equal(p.run('generationQueue.every(task=>task.count===1&&task.pfSuiteRemote&&task.payload.pfServerTaskId)'),true);
+    await p.w.pfGenerateSuite();assert.equal(calls.filter(call=>call.url==='/api/tasks/suite').length,2);
+    p.w.fetchImageAsDataUrl=async()=> 'data:image/png;base64,result';p.w.getBase64ImageDimensions=async()=>({width:1024,height:1365});
+    const result=await p.w.pfGenerateImage(p.run('generationQueue[0].payload'));assert.equal(result.ok,true);assert.equal(calls.some(call=>call.url==='/api/tasks'&&call.body),false);
+    p.w.removeQueueTask(p.run('generationQueue[0].id'));assert.equal(p.run('generationQueue.length'),3);
+    p.w.cancelQueue();await tick();assert.equal(calls.filter(call=>/\/cancel$/.test(call.url)).length,3);assert.equal(p.run("generationQueue.every(task=>task.status==='cancelled'&&!task.cancellationWarning.includes('安全取消'))"),true);
+    const before=calls.length;p.w.retryQueueTask(p.run('generationQueue[0].id'));await tick();assert.equal(calls.length,before);
+    p.w.pfShowPromptPlan();p.w.pfUseOptimizedPrompt();await p.w.pfGenerateSuite();assert.equal(calls.filter(call=>call.url==='/api/tasks/suite').length,2);
+    assert.deepEqual(p.errors,[]);
+  }finally{p.dom.window.close();}
+});
+
+uiTest('suite compilation preserves later edits and changed suboptions invalidate the adopted suite',async()=>{
+  const p=await page({preview:false,admin:true});
+  try{
+    const doc=p.w.document,goal=doc.getElementById('pfCreativeGoal');goal.value='suite';goal.dispatchEvent(new p.w.Event('change'));doc.getElementById('pfGoal_suiteCount').value='3';doc.getElementById('pfGoal_suiteCount').dispatchEvent(new p.w.Event('change',{bubbles:true}));
+    p.run("pfTeamState.textModel='vision-model';referenceImages=['one','two']");p.w.pfReferenceId=async source=>source;let finish;
+    p.w.fetch=async(url,options)=>{const body=JSON.parse(options.body);if(url==='/api/prompt-write')return {ok:true,json:async()=>({...compilePromptPlan(suiteFixture(),body.prompt,body.context),referenceImagesAnalyzed:true})};return new Promise(resolve=>finish=()=>resolve({ok:true,json:async()=>({...compilePromptPlan(body.plan,body.prompt,body.context),usesAI:false})}));};
+    await p.w.pfWritePrompt();const request=p.w.pfCompilePromptPlan();doc.getElementById('pfSuitePrompt_0').value='保留我后改的提示词';finish();await request;assert.equal(doc.getElementById('pfSuitePrompt_0').value,'保留我后改的提示词');assert.match(doc.getElementById('pfPlanStatus').textContent,/没有覆盖/);
+    p.w.pfUseOptimizedPrompt();assert.equal(p.w.pfSuiteMatches(p.w.pfSuiteReady),true);doc.getElementById('pfGoal_suiteCount').value='4';doc.getElementById('pfGoal_suiteCount').dispatchEvent(new p.w.Event('change',{bubbles:true}));
+    let submissions=0;p.w.fetch=async()=>{submissions++;throw new Error('must not submit stale suite');};await p.w.pfGenerateSuite();assert.equal(submissions,0);assert.match(doc.getElementById('pfPromptStatus').textContent,/重新规划/);assert.deepEqual(p.errors,[]);
+  }finally{p.dom.window.close();}
+});
+
+uiTest('replanning preserves manual prompt edits and retains the original brief when a retry follows an upstream failure',async()=>{
+  const p=await page({preview:false,admin:true});
+  try{
+    const doc=p.w.document,input=doc.getElementById('prompt');p.run("pfTeamState.textModel='vision-model';referenceImages=['data:image/png;base64,cup']");p.w.pfReferenceId=async()=> 'cup';
+    const briefs=[];let fail=false;p.w.fetch=async(_url,options)=>{const body=JSON.parse(options.body);briefs.push(body.prompt);return fail?{ok:false,status:502,json:async()=>({error:'上游暂时不可用'})}:{ok:true,json:async()=>({...compilePromptPlan(samplePromptPlan(),body.prompt,body.context),referenceImagesAnalyzed:true})};};
+    input.value='原始营销要求';await p.w.pfWritePrompt();p.w.pfUseOptimizedPrompt();p.w.pfCloseTeam();
+    fail=true;await p.w.pfWritePrompt();fail=false;await p.w.pfWritePrompt();assert.deepEqual(briefs,['原始营销要求','原始营销要求','原始营销要求']);
+    doc.getElementById('pfOptimizedPrompt').value='手动修改的最终提示词';doc.getElementById('pfOptimizedPrompt').dispatchEvent(new p.w.Event('input',{bubbles:true}));p.w.pfUseOptimizedPrompt();await p.w.pfWritePrompt();assert.equal(briefs.at(-1),'手动修改的最终提示词');
+    p.w.pfUseOptimizedPrompt();input.value='输入框里的新修改';await p.w.pfWritePrompt();assert.equal(briefs.at(-1),'输入框里的新修改');assert.deepEqual(p.errors,[]);
+  }finally{p.dom.window.close();}
+});
+
+uiTest('plan validation failures and edits during compilation keep the previous prompt and block inconsistent adoption',async()=>{
+  const p=await page({preview:false,admin:true});
+  try{
+    const doc=p.w.document;p.run("pfTeamState.textModel='vision-model';referenceImages=['data:image/png;base64,cup']");p.w.pfReferenceId=async()=> 'cup';
+    p.w.fetch=async()=>({ok:true,json:async()=>({...compilePromptPlan(samplePromptPlan()),referenceImagesAnalyzed:true})});await p.w.pfWritePrompt();
+    const before=doc.getElementById('pfOptimizedPrompt').value,share=doc.getElementById('pfPlan_shot_textShare');share.value='70';share.dispatchEvent(new p.w.Event('input',{bubbles:true}));
+    p.w.fetch=async()=>({ok:false,status:400,json:async()=>({error:'文案画面占比须在 0–60 之间'})});await p.w.pfCompilePromptPlan();assert.equal(doc.getElementById('pfOptimizedPrompt').value,before);assert.match(doc.getElementById('pfPlanStatus').textContent,/0–60/);assert.equal(doc.querySelector('[data-team-action="prompt-apply"]').disabled,true);
+    share.value='0';share.dispatchEvent(new p.w.Event('input',{bubbles:true}));const background=doc.getElementById('pfPlan_design_background');background.value='更换成浅蓝背景';background.dispatchEvent(new p.w.Event('input',{bubbles:true}));
+    let resolve;p.w.fetch=async()=>new Promise(r=>{resolve=r;});const pending=p.w.pfCompilePromptPlan();assert.equal(doc.getElementById('pfPromptPlanForm').disabled,true);
+    doc.getElementById('pfOptimizedPrompt').value='用户随后手动编辑的提示词';resolve({ok:true,json:async()=>compilePromptPlan({...samplePromptPlan(),design:{...samplePromptPlan().design,background:'更换成浅蓝背景'}})});await pending;
+    assert.equal(doc.getElementById('pfOptimizedPrompt').value,'用户随后手动编辑的提示词');assert.match(doc.getElementById('pfPlanStatus').textContent,/未覆盖/);assert.equal(doc.querySelector('[data-team-action="prompt-apply"]').disabled,true);assert.equal(doc.getElementById('pfPromptPlanForm').disabled,false);assert.deepEqual(p.errors,[]);
+  }finally{p.dom.window.close();}
+});
+
+uiTest('planning renders untrusted fields as text and stale reference changes prevent adoption and reopening',async()=>{
+  const p=await page({preview:false,admin:true});
+  try{
+    const doc=p.w.document;p.run("pfTeamState.textModel='vision-model';referenceImages=['data:image/png;base64,cup']");p.w.pfReferenceId=async()=> 'cup';
+    const plan=samplePromptPlan();plan.product.anchors='</textarea><img src=x onerror="alert(1)">';
+    p.w.fetch=async()=>({ok:true,json:async()=>({...compilePromptPlan(plan),referenceImagesAnalyzed:true})});await p.w.pfWritePrompt();
+    assert.equal(doc.querySelectorAll('#pfPromptPlanForm img').length,0);assert.equal(doc.getElementById('pfPlan_product_anchors').value,plan.product.anchors);
+    p.run("referenceImages=['data:image/png;base64,replaced']");p.w.pfUseOptimizedPrompt();assert.equal(doc.getElementById('prompt').value,'');p.w.pfCloseTeam();p.w.pfShowPromptPlan();assert.match(doc.getElementById('pfPromptStatus').textContent,/重新点击 AI 帮写/);assert.deepEqual(p.errors,[]);
+  }finally{p.dom.window.close();}
+});
 
 uiTest('the actual optimize button opens the comparison after a successful API response',async()=>{
   const p=await page({preview:false,admin:true});
@@ -95,7 +502,7 @@ uiTest('prompt optimization previews safely, adopts explicitly and can undo with
     p.w.fetch=async(url,options)=>{payload=JSON.parse(options.body);return {ok:true,json:async()=>({prompt:result})};};
     await p.w.pfOptimizePrompt();
     assert.equal(doc.getElementById('prompt').value,source);assert.equal(doc.getElementById('pfOptimizedPrompt').value,result);
-    assert.deepEqual(payload.context,{imageModel:'gemini-3.1-flash-image',mode:'i2i',referenceCount:1,aspectRatio:'4:5',resolution:'2K'});
+    assert.deepEqual(payload.context,{imageModel:'gemini-3.1-flash-image',mode:'i2i',referenceCount:1,aspectRatio:'4:5',resolution:'2K',outputLanguage:'ja',creativeGoal:'marketing',goalOptions:{marketingStyle:'cod'}});
     doc.querySelector('[data-team-action="prompt-apply"]').click();
     assert.equal(doc.getElementById('prompt').value,result);assert.equal(doc.getElementById('pfPromptUndoBtn').hidden,false);
     doc.getElementById('prompt').value='我后来改的文字';doc.getElementById('prompt').dispatchEvent(new p.w.Event('input',{bubbles:true}));
@@ -181,7 +588,7 @@ uiTest('node card shows saved configuration, checks on demand and resets after e
     };
     doc.getElementById('pfNodeCheck').click();assert.equal(checks,1);assert.equal(doc.getElementById('pfNodeCheck').disabled,true);doc.getElementById('pfNodeCheck').click();assert.equal(checks,1);
     resolveCheck({ok:true,status:200,modelFound:true,models:['my-image-model','<img src=x onerror=alert(1)>'],latencyMs:24,checkedAt:'2026-09-22T06:00:00.000Z',message:'模型目录可访问'});await tick();
-    assert.equal(doc.getElementById('pfNodeBadge').textContent,'连接正常');assert.match(doc.getElementById('pfNodeNotice').textContent,/HTTP 200 · 24 ms/);assert.equal(doc.getElementById('pfNodeModels').hidden,false);assert.equal(doc.getElementById('pfNodeModelList').querySelector('img'),null);
+    assert.equal(doc.getElementById('pfNodeBadge').textContent,'目录正常');assert.match(doc.getElementById('pfNodeNotice').textContent,/HTTP 200 · 24 ms/);assert.match(doc.getElementById('pfNodeNotice').textContent,/尚未验证/);assert.equal(doc.getElementById('pfNodeModels').hidden,false);assert.equal(doc.getElementById('pfNodeModelList').querySelector('img'),null);
     doc.getElementById('baseUrlInput').value='https://new.example.test/v1';doc.getElementById('pfImageModel').value='new-image-model';doc.getElementById('apiKeyInput').value='replacement-test-key';
     await p.w.pfSaveSettings();assert.equal(save.apiKey,'replacement-test-key');assert.equal(doc.getElementById('apiKeyInput').value,'');assert.equal(doc.getElementById('pfNodeAddress').textContent,'https://new.example.test/v1');assert.equal(doc.getElementById('pfNodeBadge').textContent,'已配置');assert.equal(doc.getElementById('pfNodeModels').hidden,true);assert.ok(!doc.getElementById('pfNodeCard').textContent.includes('replacement-test-key'));assert.equal(p.w.localStorage.getItem('pf_api_key'),null);
     const pending=p.w.pfCheckNode();p.w.pfSyncState({configured:true,baseUrl:'https://third.example.test/v1',model:'third-model',hasKey:true});resolveCheck({ok:true,modelFound:true,message:'stale result',models:['new-image-model']});await pending;
@@ -235,11 +642,80 @@ uiTest('image model picker defaults to Sunburst, remembers choices and freezes q
   }finally{reloaded.dom.window.close();}
 });
 
+uiTest('explicit model default survives temporary choices and reloads, stays scoped and can be reset',async()=>{
+  const options={preview:false,admin:true,defaultModel:'gpt-image-2.5-sunburst',imageModels:['gpt-image-2.5-sunburst','codex-gpt-image-2','gpt-image-2']};
+  const p=await page(options);let preference,defaultPreference;
+  try{
+    const doc=p.w.document;assert.equal(doc.getElementById('pfModelDefaultControls')?.hidden,false);
+    doc.getElementById('modelPickerTrigger').click();doc.querySelector('#modelPickerDropdown [data-base-value="codex-gpt-image-2"]').click();
+    const requestCount=p.requests.length;doc.getElementById('pfSetDefaultModel').click();await tick();
+    assert.equal(p.requests.length,requestCount);assert.equal(p.run('DEFAULT_MODEL'),'codex-gpt-image-2');
+    assert.equal(doc.getElementById('pfModelDefaultName').textContent,'codex-gpt-image-2');
+    assert.equal(doc.querySelector('#modelPickerDropdown [data-base-value="codex-gpt-image-2"] .model-tag').textContent,'默认');
+    assert.equal(doc.getElementById('pfSetDefaultModel').disabled,true);assert.equal(doc.getElementById('pfResetDefaultModel').hidden,false);
+    doc.getElementById('prompt').value='白底陶瓷杯';const task=p.w.buildQueueTask();
+    doc.getElementById('modelPickerTrigger').click();doc.querySelector('#modelPickerDropdown [data-base-value="gpt-image-2.5-sunburst"]').click();
+    assert.equal(doc.getElementById('pfSetDefaultModel').disabled,false);assert.equal(task.payload.model,'codex-gpt-image-2');
+    preference=p.w.localStorage.getItem('pf_team_model_choice');defaultPreference=p.w.localStorage.getItem('pf_team_model_default');
+    assert.equal(JSON.parse(preference).model,options.defaultModel);assert.equal(JSON.parse(defaultPreference).model,'codex-gpt-image-2');assert.deepEqual(p.errors,[]);
+  }finally{p.dom.window.close();}
+  const reloaded=await page({...options,preference,defaultPreference});try{
+    const doc=reloaded.w.document;assert.equal(doc.getElementById('mainModelSelect').value,'codex-gpt-image-2');
+    reloaded.w.pfSyncState({model:'gpt-image-2'});assert.equal(reloaded.run('DEFAULT_MODEL'),'codex-gpt-image-2');
+    reloaded.w.pfSyncState({user:{id:'other-member',name:'其他成员',role:'member'}});assert.equal(doc.getElementById('mainModelSelect').value,'gpt-image-2');
+    reloaded.w.pfSyncState({user:{id:'test-admin',name:'管理员',role:'admin'},model:options.defaultModel});
+    doc.getElementById('pfResetDefaultModel').click();await tick();
+    assert.equal(reloaded.w.localStorage.getItem('pf_team_model_default'),null);assert.equal(doc.getElementById('mainModelSelect').value,options.defaultModel);
+    assert.equal(doc.getElementById('pfResetDefaultModel').hidden,true);
+    reloaded.w.pfSyncState({user:null});assert.equal(doc.getElementById('pfModelDefaultControls').hidden,true);assert.deepEqual(reloaded.errors,[]);
+  }finally{reloaded.dom.window.close();}
+  const removed=await page({...options,imageModels:[options.defaultModel],preference,defaultPreference});try{
+    assert.equal(removed.w.document.getElementById('mainModelSelect').value,options.defaultModel);assert.equal(removed.run('DEFAULT_MODEL'),options.defaultModel);
+  }finally{removed.dom.window.close();}
+});
+
+uiTest('default model storage failure keeps the existing default and preview cannot save defaults',async()=>{
+  const p=await page({preview:false,admin:true,imageModels:['my-image-model','codex-gpt-image-2']});try{
+    const doc=p.w.document;p.run("applyModel(findModelByBaseValue('codex-gpt-image-2','gpt25').model)");
+    p.run("Storage.prototype.setItem=function(){throw new Error('Storage unavailable')}");
+    doc.getElementById('pfSetDefaultModel').click();await tick();assert.equal(p.run('DEFAULT_MODEL'),'my-image-model');
+    assert.equal(doc.getElementById('pfModelDefaultName').textContent,'my-image-model');assert.deepEqual(p.errors,[]);
+  }finally{p.dom.window.close();}
+  const preview=await page();try{assert.equal(preview.w.document.getElementById('pfModelDefaultControls')?.hidden,true);}finally{preview.dom.window.close();}
+});
+
+uiTest('batch optimizer sends references per task rather than the sum of every queued image',async()=>{
+  const p=await page({preview:false,admin:true});try{
+    p.run("currentMode='batch_image';fixedReferenceImages=Array(32).fill('fixed-product');batchReferenceImages=Array(20).fill('batch-target');pfTeamState.textModel='text-model'");
+    const context=p.w.pfPromptContext();assert.equal(context.referenceCount,33);assert.equal(context.fixedReferenceCount,32);assert.equal(context.batchImageCount,20);
+    const doc=p.w.document;doc.getElementById('prompt').value='根据固定产品图逐张替换模特的衣服';let sent;
+    p.w.pfApi=async(url,options)=>{sent={url,...options};return {prompt:'固定产品图为衣服外观依据，逐张替换模特身上的衣服。'};};
+    doc.getElementById('pfPromptOptimizeBtn').click();await tick();assert.equal(sent.body.context.referenceCount,33);
+    assert.equal(sent.body.context.batchImageCount,20);assert.ok(doc.getElementById('pfOptimizedPrompt'));
+    p.run("batchReferenceImages=[]");assert.equal(p.w.pfPromptContext().referenceCount,32);assert.deepEqual(p.errors,[]);
+  }finally{p.dom.window.close();}
+});
+
+uiTest('catalog checks show actual generation history separately instead of claiming images work',async()=>{
+  const p=await page({preview:false,admin:true});try{
+    p.w.pfApi=async()=>({ok:true,modelFound:true,status:200,models:['my-image-model'],message:'模型目录可访问',activity:{lastTask:{model:'my-image-model',status:'uncertain',started_at:'2026-10-16T03:00:00Z',finished_at:'2026-10-16T03:01:00Z'},lastSuccess:{model:'older-model',finished_at:'2026-10-15T03:00:00Z'}}});
+    await p.w.pfCheckNode();const doc=p.w.document;
+    assert.equal(doc.getElementById('pfNodeBadge').textContent,'目录正常');assert.match(doc.getElementById('pfNodeNotice').textContent,/结果待确认/);
+    assert.match(doc.getElementById('pfNodeNotice').textContent,/older-model/);assert.match(doc.getElementById('pfNodeNotice').textContent,/最近成功/);assert.deepEqual(p.errors,[]);
+  }finally{p.dom.window.close();}
+});
+
 uiTest('admin imports only image models into settings without silently saving them',async()=>{
   const p=await page({preview:false,admin:true});try{
-    await p.w.pfOpenSettings();const calls=[];p.w.pfApi=async(url,options)=>{calls.push({url,...options});return {ok:true,models:['gpt-5.6','auto','gpt-image-2','gpt-image-2.5-sunburst']};};
+    await p.w.pfOpenSettings();const calls=[];p.w.pfApi=async(url,options)=>{calls.push({url,...options});return {ok:true,models:['gpt-5.6','codex-gpt-5.6','auto','gpt-image-2','gpt-image-2.5-sunburst','codex-gpt-image-2','gemini-3.1-flash-image']};};
     await p.w.pfImportModels();const value=p.w.document.getElementById('pfImageModels').value;
     assert.match(value,/gpt-image-2.5-sunburst/);assert.doesNotMatch(value,/gpt-5.6|auto/);assert.equal(calls.length,1);assert.equal(calls[0].url,'/api/settings/check');
+    assert.ok(value.split('\n').includes('codex-gpt-image-2'));assert.ok(value.split('\n').includes('gemini-3.1-flash-image'));
+    p.w.pfSyncState({model:'codex-gpt-image-2',imageModels:value.split('\n')});
+    assert.equal(p.w.document.getElementById('mainModelSelect').value,'codex-gpt-image-2');
+    p.w.document.getElementById('prompt').value='白底陶瓷杯';const task=p.w.buildQueueTask();
+    assert.equal(task.model,'codex-gpt-image-2');assert.equal(task.payload.model,'codex-gpt-image-2');
+    p.w.fillInpaintModels();assert.equal(p.run('localEditModelState.selectedModel.baseValue'),'codex-gpt-image-2');
     p.w.document.getElementById('baseUrlInput').value='https://unsaved.test/v1';await p.w.pfImportModels();assert.equal(calls.length,1);
   }finally{p.dom.window.close();}
 });

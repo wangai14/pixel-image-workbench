@@ -1,11 +1,11 @@
 // Read-only upstream check: unseals each configured node's key and calls GET /v1/models.
 //   node scripts/check-nodes.mjs          (run from the project root)
 // Prints HTTP status and the model count only; never prints keys.
-import { openStore } from '../lib/store.mjs';
+import { openStoreReadOnly } from '../lib/store.mjs';
 import { unseal } from '../lib/security.mjs';
 import path from 'node:path';
 
-const { db, key } = openStore(path.resolve(process.env.DATA_DIR || 'data'));
+const { db, key } = openStoreReadOnly(path.resolve(process.env.DATA_DIR || 'data'));
 const settings = db.prepare('SELECT * FROM settings WHERE id=1').get();
 const nodes = JSON.parse(settings.image_nodes || '[]');
 
@@ -43,3 +43,4 @@ if (settings.text_base_url) {
   const base = settings.text_base_url.replace(/\/v1\/?$/, '');
   await probe('text:' + settings.text_model, base, unseal(settings.text_api_key, key));
 }
+db.close();
