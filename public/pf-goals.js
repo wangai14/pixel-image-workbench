@@ -133,7 +133,7 @@ async function pfGenerateSuite(){
       const refs=[];for(const source of base.payload.images_base64||[])refs.push(await pfReferenceId(source));
       if(!pfSuiteMatches(ready))throw new Error('上传期间图片或设置已修改，整套任务尚未提交，请重新规划。');
       const payload=base.payload,resolution=String(payload.resolution||'').toUpperCase(),ratio=String(payload.aspect_ratio||payload.ratio||'');
-      ready.baseTask=base;ready.pendingBody={prompts:ready.prompts.map(({name,prompt})=>({name,prompt})),requestKey:ready.requestKey,model:payload.model,size:/^\d+x\d+$/.test(payload.finalSize||'')?payload.finalSize:/^\d+x\d+$/.test(payload.size||'')?payload.size:'auto',referenceIds:refs,targetPlatform:payload.target_platform||'auto',outputLanguage:payload.output_language||'',...(['1K','2K','4K'].includes(resolution)?{resolution}:{}),...(/^\d+:\d+$/.test(ratio)?{aspectRatio:ratio}:{})};
+      ready.baseTask=base;ready.pendingBody={...pfPayloadOutputOptions(payload),prompts:ready.prompts.map(({name,prompt})=>({name,prompt})),requestKey:ready.requestKey,model:payload.model,size:/^\d+x\d+$/.test(payload.finalSize||'')?payload.finalSize:/^\d+x\d+$/.test(payload.size||'')?payload.size:'auto',referenceIds:refs,targetPlatform:payload.target_platform||'auto',outputLanguage:payload.output_language||'',...(['1K','2K','4K'].includes(resolution)?{resolution}:{}),...(/^\d+:\d+$/.test(ratio)?{aspectRatio:ratio}:{})};
     }
     const result=await pfApi('/api/tasks/suite',{method:'POST',body:ready.pendingBody});
     if(!Array.isArray(result.tasks)||result.tasks.length!==ready.prompts.length||result.tasks.some(item=>!item.id))throw new Error('返回结果不完整，请先核对团队任务；再次点击会核对同一组任务。');

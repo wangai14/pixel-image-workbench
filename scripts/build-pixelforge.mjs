@@ -63,7 +63,7 @@ replaceFunction('switchRatioForProvider', `function switchRatioForProvider() {
 }`);
 core = core.replace('function initCustomPicker(opts) {', 'function initCustomPicker(opts) {\n        if(opts.hiddenId==="ratio")return pfInitRatioPicker(opts);');
 core = core.replace(/(options: getCurrentRatioOptions\(\),\s*defaultValue:) "auto"/, '$1 "3:4"');
-core = core.replace('var payload = {', 'var payload = {\n          target_platform: pfCurrentTargetPlatform(),\n          output_language: pfCurrentOutputLanguage(),');
+core = core.replace('var payload = {', 'var payload = {\n          ...pfOutputOptions(),\n          target_platform: pfCurrentTargetPlatform(),\n          output_language: pfCurrentOutputLanguage(),');
 core = core.replace('payload: payload,', 'payload: payload,\n          target_platform: payload.target_platform,\n          output_language: payload.output_language,');
 for (const name of ['migrateUnifiedApiKey','migrateLegacyGpt2Selection','migrateLegacyGpt25CSelection','migrateGpt25DefaultChannelToS']) {
   replaceFunction(name, `function ${name}() { return ''; }`);
@@ -94,10 +94,15 @@ replaceFunction('setGenerateButtonIdle', `function setGenerateButtonIdle(btn) {
 }`);
 replaceFunction('localEditFetchOnce', `async function localEditFetchOnce(task,model,generation) {
   var body=task.reqBody||{};
-  var result=await pfGenerateImage({model:model||body.model||task.model, prompt:body.prompt||task.prompt, images_base64:body.image||[], size:body.size||task.size, finalSize:body.size||task.size, resolution:task.resolutionPreset||task.quality},generation);
-  return result.ok ? {ok:true,resultUrl:result.imageData} : {ok:false,cancelled:result.cancelled,error:result.data.error};
+  var result=await pfGenerateImage({...pfPayloadOutputOptions(body),model:model||body.model||task.model, prompt:body.prompt||task.prompt, images_base64:body.image||[], size:body.size||task.size, finalSize:body.size||task.size, resolution:task.resolutionPreset||task.quality},generation);
+  return result.ok ? {ok:true,resultUrl:result.imageData,sourceUrl:result.sourceUrl} : {ok:false,cancelled:result.cancelled,error:result.data.error};
 }`);
 replaceFunction('optimizeMainPromptWithFallback', `async function optimizeMainPromptWithFallback() { return pfOptimizePrompt(); }`);
+core=core.replace('reqBody: req.body,','reqBody: Object.assign({},req.body,pfOutputOptions()),');
+replaceFunction('downloadImage', `function downloadImage(dataUrl,filename) {
+  var mime=String(dataUrl).match(/^data:image\\/(png|jpeg|webp|gif|svg\\+xml)[;,]/i),ext=mime?({jpeg:'jpg','svg+xml':'svg'}[mime[1]]||mime[1]):'png';
+  var a=document.createElement('a');a.href=dataUrl;a.download=(filename?filename.replace(/\\.[^.]+$/,''):'PixelForge_'+Date.now())+'.'+ext;document.body.appendChild(a);a.click();a.remove();
+}`);
 replaceFunction('syncPromptPlaceholderByMode', `function syncPromptPlaceholderByMode(mode) {
   var input=document.getElementById('prompt');if(!input)return;
   var batch=(mode||getCurrentSourceMode())==='batch_image';
@@ -106,22 +111,33 @@ replaceFunction('syncPromptPlaceholderByMode', `function syncPromptPlaceholderBy
 }`);
 replaceFunction('clearLegacyHeavyCacheForLightMode', `function clearLegacyHeavyCacheForLightMode() { /* Preserve history; no destructive heuristic migration. */ }`);
 
-// Save images before publishing metadata. Serialize concurrent history commits.
+// Store only authenticated media pointers, never another copy of image pixels.
 replaceFunction('saveToHistory', `function saveToHistory(entry) {
   var job=(window.pfHistoryWriteChain||Promise.resolve()).then(async function(){
+    var source;try{source=new URL(entry.sourceUrl,location.origin);}catch(e){return '';}
+    if(source.origin!==location.origin||!/^\\/media\\/[\\w-]+$/.test(source.pathname))return '';
     var id='img_'+Date.now()+'_'+Math.random().toString(36).slice(2,10);
-    if(!historyImageDB) await initHistoryImageDB();
-    if(!await putHistoryImage(id,entry.imageData)) { showToast('图片已存入团队作品，但当前浏览器历史保存失败。','warning'); return ''; }
-    var meta=Object.assign({},entry,{id:id,timestamp:entry.timestamp||Date.now()});
-    delete meta.imageData;
-    if(/^data:|^blob:/i.test(meta.sourceUrl||'')) meta.sourceUrl='';
+    var meta={id:id,timestamp:entry.timestamp||Date.now(),sourceUrl:source.pathname};
+    ['prompt','model','modelGroup','sourceMode','sourceModeLabel','size','resolution','finalSize','width','height','actualWidth','actualHeight','taskId','imageIndex','totalCount'].forEach(function(key){if(typeof entry[key]==='string'||typeof entry[key]==='number')meta[key]=entry[key];});
     var all=getHistory();all.unshift(meta);var kept=all.slice(0,30);
     try {localStorage.setItem('pf_history',JSON.stringify(kept));}
-    catch(e){await delHistoryImage(id);showToast('浏览器历史空间不足，图片仍在团队作品中。','warning');return '';}
-    for(var old of all.slice(30)) if(old&&old.id) await delHistoryImage(old.id);
+    catch(e){showToast('历史索引保存失败，请从团队任务查看结果。','warning');return '';}
     return id;
   });
   window.pfHistoryWriteChain=job.catch(function(){});return job;
+}`);
+core=core.replace('function getHistoryImage(id) {',`function getHistoryImage(id) {
+        var entry=getHistory().find(function(item){return item.id===id;});
+        if(entry&&typeof entry.sourceUrl==='string'&&/^\\/media\\/[\\w-]+$/.test(entry.sourceUrl))return Promise.resolve(entry.sourceUrl);`);
+replaceFunction('initAutoSave',`async function initAutoSave() { autoSaveEnabled=false;updateAutoSaveUI(); }`);
+replaceFunction('toggleAutoSave',`async function toggleAutoSave() { autoSaveEnabled=false;updateAutoSaveUI();showToast('原图由生图服务保存，面板只记录地址；需要副本时请手动下载。','info'); }`);
+replaceFunction('selectAutoSaveFolder',`async function selectAutoSaveFolder() { return toggleAutoSave(); }`);
+replaceFunction('autoSaveImageToFolder',`async function autoSaveImageToFolder() { return false; }`);
+replaceFunction('updateAutoSaveUI',`function updateAutoSaveUI() {
+  autoSaveEnabled=false;
+  ['autoSaveFolderName','autoSaveFolderNameLeft'].forEach(function(id){var el=document.getElementById(id);if(el){el.textContent='原图由生图服务保存';el.title='面板不重复保存原图；仅返回图片内容的节点使用短时内存预览。';}});
+  ['autoSaveToggleIcon','autoSaveToggleIconLeft'].forEach(function(id){var el=document.getElementById(id);if(el)el.hidden=true;});
+  var button=document.getElementById('selectFolderBtn');if(button){button.disabled=true;button.textContent='不重复保存原图 · 可手动下载';}
 }`);
 core = core.replace('var ext = file.name.split(\'.\').pop() || \'png\';', `if(typeof file==='string') file=await (await fetch(file)).blob();
               if(file && file.blob) file=file.blob;
@@ -131,6 +147,7 @@ core = core.replace('entry.historyId = saveToHistory(entry);', 'entry.historyId 
 core = core.replace(/(autoSaveJobs\.push\(autoSaveImageToFolder[^\n]+\n\s*}\n\s*)}\);/, '$1}));');
 core = core.replace(/          saveToHistory\(\{([\s\S]*?)\n          }\);\n          var doneTip/, `          var localEntry = {$1
           };
+          localEntry.sourceUrl = pollResult.sourceUrl;
           localEntry.historyId = await saveToHistory(localEntry);
           if(autoSaveEnabled&&autoSaveDirectoryHandle) {
             var localSaved=await autoSaveImageToFolder(resultUrl,localEntry,(task.reqBody||{}).image||[],0);
@@ -203,7 +220,7 @@ const nodePanel = `<details class="pf-node-pool" id="pfNodePool">
               <div><dt>默认模型</dt><dd id="pfNodeModel">—</dd></div>
               <div><dt>密钥</dt><dd id="pfNodeKey">—</dd></div>
             </dl>
-            <div class="pf-node-actions"><button type="button" id="pfNodeConfigure" data-team-action="node-settings" hidden>配置节点</button><button type="button" id="pfNodeCheck" data-team-action="node-check" disabled hidden>检测目录</button><button type="button" id="pfPrimaryToggle" data-node-toggle="primary" hidden>停用</button><span id="pfNodeEditMode"></span></div>
+            <div class="pf-node-actions"><button type="button" id="pfNodeConfigure" data-team-action="node-settings" hidden>配置节点</button><button type="button" id="pfNodeCheck" data-team-action="node-check" disabled hidden>检测目录</button><button type="button" id="pfPrimarySync" data-node-sync="primary" disabled hidden>同步模型</button><button type="button" id="pfPrimaryToggle" data-node-toggle="primary" hidden>停用</button><span id="pfNodeEditMode"></span></div>
             <p id="pfNodeNotice" class="pf-node-notice" role="status" aria-live="polite">登录后可查看当前使用的图片服务。</p>
             <details id="pfNodeModels" class="pf-node-models" hidden><summary>节点返回的模型</summary><div id="pfNodeModelList"></div></details>
           </section><div id="pfNodePoolList"></div></div>

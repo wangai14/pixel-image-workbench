@@ -8,7 +8,7 @@ import { IDBFactory } from 'fake-indexeddb';
 import {samplePromptPlan} from './fixtures/prompt-plan.mjs';
 import {suiteFixture} from './fixtures/suite-plan.mjs';
 import {hookFixture,hookExample} from './fixtures/hook-plan.mjs';
-import {compilePromptPlan} from '../lib/prompt-plan.mjs';
+import {compilePromptPlan,normalizePromptPlan} from '../lib/prompt-plan.mjs';
 
 const artifactsReady=['pixelforge.html','pixelforge.js','pf-actions.js'].every(f=>existsSync(new URL('../public/'+f,import.meta.url)));
 // Built from the third-party original page, which is not distributable; skip when it is absent.
@@ -43,6 +43,207 @@ async function page({preview=true,admin=false,defaultModel='my-image-model',imag
   await tick();
   return {dom,w,errors,requests,run:code=>new Script(code).runInContext(dom.getInternalVMContext())};
 }
+
+uiTest('saved plans preserve manual prompts, compare versions and restore only after confirmation without generation',async()=>{
+ const p=await page({preview:false,admin:true});
+ try{
+  const doc=p.w.document,context=JSON.parse(JSON.stringify(p.w.pfPromptContext())),plan=samplePromptPlan();
+  p.w.pfPromptDraft={original:'原始需求',requirements:'原始需求',context,userId:'test-admin',sources:[],plan,selection:{entries:[],note:'测试'},compiledPlanKey:JSON.stringify(plan),lastCompiledPrompt:'初始提示词'};doc.getElementById('prompt').value='原始需求';
+  let posted,calls=[];
+  const revision={requirements:'保存的需求',plan,context,prompts:['保存的提示词'],references:[]};
+  const detail={id:'plan-one',name:'测试方案',owner_id:'test-admin',latestVersion:2,version:2,versions:[{version:2,editor_name:'Admin'},{version:1,editor_name:'Admin'}],revision};
+  p.w.fetch=async(url,options={})=>{calls.push(String(url));if(options.method==='POST'){posted=JSON.parse(options.body);return {ok:true,json:async()=>({id:'plan-one',version:1})};}return {ok:true,json:async()=>url.includes('version=1')?{...detail,version:1,revision:{...revision,prompts:['旧版提示词']}}:detail};};
+  p.w.pfShowPromptPlan();doc.getElementById('pfPlanSaveName').value='我的商品方案';doc.getElementById('pfOptimizedPrompt').value='我手动改过的提示词';
+  await p.w.pfSaveCurrentPlan(false);assert.equal(posted.prompts[0],'我手动改过的提示词');assert.equal(posted.name,'我的商品方案');assert.deepEqual(posted.references,[]);
+  await p.w.pfOpenSavedPlan('plan-one',1);assert.match(doc.getElementById('pfTeamBody').textContent,/旧版提示词/);assert.match(doc.getElementById('pfSavedDiff').textContent,/保存的提示词/);
+  p.w.confirm=()=>false;await p.w.pfRestoreSavedPlan();assert.equal(doc.getElementById('prompt').value,'原始需求');
+  p.w.confirm=()=>true;await p.w.pfRestoreSavedPlan();assert.equal(doc.getElementById('prompt').value,'保存的需求');assert.equal(doc.getElementById('pfOptimizedPrompt').value,'旧版提示词');assert.ok(p.w.pfPromptInputsMatch(p.w.pfPromptDraft));
+  assert.equal(doc.querySelector('[data-team-action="plan-save"]').disabled,true);assert.equal(doc.querySelector('[data-team-action="plan-copy"]').disabled,false);assert.match(doc.getElementById('pfPlanSaveStatus').textContent,/历史版本|另存/);
+  await p.w.pfOpenSavedPlan('plan-one');p.w.pfSavedPlanDetail.revision.references=[{id:'gone',role:'reference',available:false}];await assert.rejects(p.w.pfRestoreSavedPlan(),/参考图/);
+  assert.ok(calls.every(url=>!url.includes('/api/tasks')&&!url.includes('/api/prompt-write')));assert.deepEqual(p.errors,[]);
+ }finally{p.dom.window.close();}
+});
+
+uiTest('restoring a saved batch plan preserves reference roles, batch mode and settings through adoption',async()=>{
+ const p=await page({preview:false,admin:true});
+ try{
+  const doc=p.w.document,plan=samplePromptPlan();
+  p.run("referenceImages=[];fixedReferenceImages=['http://127.0.0.1:4187/media/product-a'];batchReferenceImages=['http://127.0.0.1:4187/media/person-a','http://127.0.0.1:4187/media/person-b'];switchToBatch();");
+  const context=JSON.parse(JSON.stringify(p.w.pfPromptContext()));
+  const refs=[{id:'product-a',role:'product',available:true,name:'商品'},{id:'person-a',role:'target',available:true,name:'模特一'},{id:'person-b',role:'target',available:true,name:'模特二'}];
+  const detail={id:'batch-plan',name:'批量换装',owner_id:'test-admin',latestVersion:1,version:1,versions:[{version:1,editor_name:'Admin'}],revision:{requirements:'保持同款',plan,context,prompts:['批量手动提示词'],references:refs}};
+  p.w.fetch=async()=>({ok:true,json:async()=>detail});p.w.confirm=()=>true;
+  await p.w.pfOpenSavedPlan('batch-plan');await p.w.pfRestoreSavedPlan();
+  assert.equal(p.w.pfPromptContext().mode,'batch_image');assert.equal(p.w.pfPromptContext().fixedReferenceCount,1);assert.equal(p.w.pfPromptContext().batchImageCount,2);
+  assert.equal(p.run('fixedReferenceImages.length'),1);assert.equal(p.run('batchReferenceImages.length'),2);
+  assert.ok(p.w.pfPromptInputsMatch(p.w.pfPromptDraft));assert.equal(doc.getElementById('pfOptimizedPrompt').value,'批量手动提示词');
+  p.w.pfUseOptimizedPrompt();assert.equal(doc.getElementById('prompt').value,'批量手动提示词');
+  assert.deepEqual(p.errors,[]);
+ }finally{p.dom.window.close();}
+});
+
+uiTest('saved image plans restore selected 2K, aspect ratio, platform, language and original reference',async()=>{
+ const p=await page({preview:false,admin:true});
+ try{
+  const doc=p.w.document,plan=samplePromptPlan();
+  p.run("referenceImages=['http://127.0.0.1:4187/media/product-a'];updateTabs('i2i');setResolution('2k',document.querySelector('#resBtnGroup [data-res=\"2k\"]'));");
+  doc.getElementById('ratioPicker')._setValue('4:5');doc.getElementById('pfPlatformPicker')._setValue('amazon');doc.getElementById('pfLanguagePicker')._setValue('th');
+  doc.getElementById('pfCreativeGoal').value='tryon';p.run("pfGoalValues={modelType:'female',pose:'walk',angle:'side',scene:'street'};pfRenderGoalOptions()");
+  const context=JSON.parse(JSON.stringify(p.w.pfPromptContext()));assert.equal(context.resolution,'2K');
+  const detail={id:'image-plan',name:'穿搭',owner_id:'test-admin',latestVersion:1,version:1,versions:[{version:1,editor_name:'Admin'}],revision:{requirements:'保留衣服',plan,context,prompts:['手动穿搭提示词'],references:[{id:'product-a',role:'reference',available:true,name:'产品图'}]}};
+  p.run("referenceImages=[];updateTabs('t2i');setResolution('1k',document.querySelector('#resBtnGroup [data-res=\"1k\"]'));");
+  doc.getElementById('ratioPicker')._setValue('3:4');doc.getElementById('pfLanguagePicker')._setValue('ja');
+  p.w.fetch=async()=>({ok:true,json:async()=>detail});p.w.confirm=()=>true;
+  await p.w.pfOpenSavedPlan('image-plan');await p.w.pfRestoreSavedPlan();
+  assert.deepEqual(JSON.parse(JSON.stringify(p.w.pfPromptContext())),context);
+  assert.equal(doc.querySelector('#resBtnGroup [data-res="2k"]').classList.contains('active-purple'),true);
+  assert.equal(p.run('referenceImages[0]'),'http://127.0.0.1:4187/media/product-a');assert.equal(doc.getElementById('pfOptimizedPrompt').value,'手动穿搭提示词');
+  assert.deepEqual(p.errors,[]);
+ }finally{p.dom.window.close();}
+});
+
+uiTest('saved suite retains individual manually edited prompts and supports editing after restoration',async()=>{
+ const p=await page({preview:false,admin:true});
+ try{
+  const doc=p.w.document,plan=normalizePromptPlan(suiteFixture());
+  doc.getElementById('pfCreativeGoal').value='suite';p.run("pfGoalValues={suiteCount:3,colors:'红色、白色'};pfRenderGoalOptions()");
+  const context=JSON.parse(JSON.stringify(p.w.pfPromptContext()));
+  const detail={id:'suite-plan',name:'三张套图',owner_id:'test-admin',latestVersion:1,version:1,versions:[{version:1,editor_name:'Admin'}],revision:{requirements:'展示商品',plan,context,prompts:['人工主图','人工细节','人工多色'],references:[]}};
+  p.w.fetch=async()=>({ok:true,json:async()=>detail});p.w.confirm=()=>true;
+  await p.w.pfOpenSavedPlan('suite-plan');await p.w.pfRestoreSavedPlan();
+  assert.ok(p.w.pfPromptInputsMatch(p.w.pfPromptDraft));assert.equal(doc.getElementById('pfSuitePrompt_0').value,'人工主图');assert.equal(doc.getElementById('pfSuitePrompt_1').value,'人工细节');
+  assert.ok(doc.getElementById('pfPlanSaveName'));p.w.pfUseSuitePlan();assert.match(doc.getElementById('prompt').value,/已采用商品详情套图/);
+  assert.deepEqual(p.errors,[]);
+ }finally{p.dom.window.close();}
+});
+
+uiTest('a late save response distinguishes the saved snapshot from subsequent prompt edits',async()=>{
+ const p=await page({preview:false,admin:true});
+ try{
+  const doc=p.w.document,plan=samplePromptPlan(),context=JSON.parse(JSON.stringify(p.w.pfPromptContext()));
+  doc.getElementById('prompt').value='我的原文';
+  p.w.pfPromptDraft={original:'我的原文',requirements:'我的原文',context,userId:'test-admin',sources:[],plan,selection:{entries:[],note:'测试'},compiledPlanKey:JSON.stringify(plan),lastCompiledPrompt:'原提示词'};
+  p.w.pfShowPromptPlan();doc.getElementById('pfPlanSaveName').value='慢速保存';
+  let finish,posted;p.w.fetch=async(_url,options)=>{posted=JSON.parse(options.body);return new Promise(resolve=>finish=resolve);};
+  const pending=p.w.pfSaveCurrentPlan();await tick();assert.equal(posted.prompts[0],'原提示词');
+  doc.getElementById('pfOptimizedPrompt').value='提交之后继续编辑';
+  finish({ok:true,json:async()=>({id:'new-plan',version:1})});await pending;
+  assert.match(doc.getElementById('pfPlanSaveStatus').textContent,/提交时|再次保存/);assert.equal(p.w.pfPromptDraft.savedVersion,1);
+  assert.equal(doc.getElementById('pfOptimizedPrompt').value,'提交之后继续编辑');assert.deepEqual(p.errors,[]);
+ }finally{p.dom.window.close();}
+});
+
+uiTest('a late save response does not attach its identity to a different draft or leave its buttons disabled',async()=>{
+ const p=await page({preview:false,admin:true});
+ try{
+  const doc=p.w.document,plan=samplePromptPlan(),context=JSON.parse(JSON.stringify(p.w.pfPromptContext()));
+  const draft=original=>({original,requirements:original,context,userId:'test-admin',sources:[],plan:structuredClone(plan),selection:{entries:[],note:'测试'},compiledPlanKey:JSON.stringify(plan),lastCompiledPrompt:'手动提示词'});
+  doc.getElementById('prompt').value='第一份';p.w.pfPromptDraft=draft('第一份');p.w.pfShowPromptPlan();doc.getElementById('pfPlanSaveName').value='第一份';
+  let finish;p.w.fetch=async()=>new Promise(resolve=>finish=resolve);
+  const pending=p.w.pfSaveCurrentPlan();await tick();p.w.pfCloseTeam();
+  doc.getElementById('prompt').value='第二份';p.w.pfPromptDraft=draft('第二份');p.w.pfShowPromptPlan();
+  assert.equal(doc.querySelector('[data-team-action="plan-save"]').disabled,true);
+  finish({ok:true,json:async()=>({id:'first-plan',version:1})});await pending;
+  assert.equal(doc.querySelector('[data-team-action="plan-save"]').disabled,false);assert.equal(p.w.pfPromptDraft.savedId,undefined);assert.deepEqual(p.errors,[]);
+ }finally{p.dom.window.close();}
+});
+
+uiTest('version comparison labels product design changes and displays changed reference identities',async()=>{
+ const p=await page({preview:false,admin:true});
+ try{
+  const doc=p.w.document,old=samplePromptPlan(),latest=samplePromptPlan();latest.design.background='最新蓝色背景';
+  const context=JSON.parse(JSON.stringify(p.w.pfPromptContext()));
+  const base={id:'compare-plan',name:'商品方案',owner_id:'test-admin',latestVersion:2,version:2,versions:[{version:2,editor_name:'Admin'},{version:1,editor_name:'Admin'}]};
+  const older={...base,version:1,revision:{plan:old,context,requirements:'',prompts:['旧版'],references:[{id:'old-photo',name:'旧商品图',role:'reference',available:true}]}};
+  const newer={...base,revision:{plan:latest,context,requirements:'',prompts:['新版'],references:[{id:'new-photo',name:'新商品图',role:'reference',available:true}]}};
+  p.w.fetch=async url=>({ok:true,json:async()=>String(url).includes('version=1')?older:newer});
+  await p.w.pfOpenSavedPlan('compare-plan',1);const diff=doc.getElementById('pfSavedDiff').textContent;
+  assert.match(diff,/背景设计/);assert.match(diff,/最新蓝色背景/);assert.match(diff,/旧商品图/);assert.match(diff,/新商品图/);assert.match(diff,/提示词/);
+  assert.deepEqual(p.errors,[]);
+ }finally{p.dom.window.close();}
+});
+
+uiTest('version comparison pins the latest version from the selected record when another member saves concurrently',async()=>{
+ const p=await page({preview:false,admin:true});
+ try{
+  const context=JSON.parse(JSON.stringify(p.w.pfPromptContext())),plan=samplePromptPlan(),seen=[];
+  const base={id:'racing-plan',name:'多人方案',owner_id:'test-admin',versions:[{version:2,editor_name:'Admin'},{version:1,editor_name:'Admin'}]};
+  p.w.fetch=async url=>{
+   url=String(url);seen.push(url);
+   const selected=url.endsWith('version=1'),number=selected?1:2;
+   const body={...base,version:number,latestVersion:selected?2:3,revision:{plan,context,requirements:'',prompts:[selected?'第一版':'第二版'],references:[]}};
+   return {ok:true,json:async()=>body};
+  };
+  await p.w.pfOpenSavedPlan('racing-plan',1);
+  assert.deepEqual(seen,['/api/plans/racing-plan?version=1','/api/plans/racing-plan?version=2']);
+  assert.match(p.w.document.getElementById('pfTeamBody').textContent,/最新 v2/);assert.match(p.w.document.getElementById('pfSavedDiff').textContent,/第二版/);
+  assert.deepEqual(p.errors,[]);
+ }finally{p.dom.window.close();}
+});
+
+uiTest('restoring rechecks the saved version and reference availability before replacing an edited workspace',async()=>{
+ const p=await page({preview:false,admin:true});
+ try{
+  const doc=p.w.document,plan=samplePromptPlan();
+  p.run("referenceImages=['http://127.0.0.1:4187/media/original-ref'];updateTabs('i2i');");
+  const context=JSON.parse(JSON.stringify(p.w.pfPromptContext()));
+  const detail={id:'verify-plan',name:'商品方案',owner_id:'test-admin',latestVersion:1,version:1,versions:[{version:1,editor_name:'Admin'}],revision:{requirements:'保存的需求',plan,context,prompts:['保存的提示词'],references:[{id:'saved-ref',role:'reference',available:true,name:'原图'}]}};
+  let detailCalls=0,mediaCalls=0,resolveMedia;
+  p.w.fetch=async url=>{
+   if(String(url).startsWith('/media/')){mediaCalls++;return new Promise(resolve=>resolveMedia=resolve);}
+   detailCalls++;return {ok:true,json:async()=>detail};
+  };
+  p.w.confirm=()=>true;doc.getElementById('prompt').value='我的原文';
+  await p.w.pfOpenSavedPlan('verify-plan');const pending=p.w.pfRestoreSavedPlan();await tick();
+  assert.equal(mediaCalls,1,'原图应经过实际可读性检查');assert.equal(doc.getElementById('prompt').value,'我的原文');
+  doc.getElementById('prompt').value='检查期间的新编辑';resolveMedia({ok:true,body:{cancel:async()=>{}}});
+  await assert.rejects(pending,/改变|修改/);assert.equal(doc.getElementById('prompt').value,'检查期间的新编辑');assert.ok(detailCalls>=2);
+  assert.equal(p.run('referenceImages[0]'),'http://127.0.0.1:4187/media/original-ref');
+  await p.w.pfOpenSavedPlan('verify-plan');p.w.fetch=async url=>String(url).startsWith('/media/')?{ok:false,status:502}:{ok:true,json:async()=>detail};
+  await assert.rejects(p.w.pfRestoreSavedPlan(),/参考图/);assert.equal(doc.getElementById('prompt').value,'检查期间的新编辑');
+  assert.deepEqual(p.errors,[]);
+ }finally{p.dom.window.close();}
+});
+
+uiTest('task history filters, paginates and ignores stale or closed-modal responses',async()=>{
+ const p=await page({preview:false,admin:true});
+ try{
+  const doc=p.w.document,pending=[];
+  p.w.fetch=async url=>new Promise(resolve=>pending.push({url:String(url),resolve}));
+  const result=(total,page=1)=>({tasks:[],pagination:{total,page,pages:3,pageSize:30},filters:{members:[{id:'one',name:'成员 <一>'}],models:['image-a']}});
+  const respond=(index,value)=>pending[index].resolve({ok:true,json:async()=>value});
+  const first=p.w.pfShowTasks();await tick();assert.match(pending[0].url,/page=1/);respond(0,result(70));await first;
+  assert.match(doc.getElementById('pfHistoryCount').textContent,/70/);
+  doc.querySelector('#pfHistoryForm [name="status"]').value='failed';
+  doc.getElementById('pfHistoryForm').dispatchEvent(new p.w.Event('submit',{bubbles:true,cancelable:true}));await tick();
+  assert.match(pending[1].url,/status=failed/);respond(1,result(60));await tick();
+  doc.querySelector('[data-history-page="2"]').click();await tick();assert.match(pending[2].url,/page=2/);
+  const newer=p.w.pfShowTasks(1);await tick();respond(3,result(12));await newer;respond(2,result(60,2));await tick();
+  assert.match(doc.getElementById('pfHistoryCount').textContent,/12/);
+  const closed=p.w.pfShowTasks(1);await tick();p.w.pfCloseTeam();respond(4,result(99));await closed;
+  assert.equal(doc.getElementById('pfTeamModal').style.display,'none');
+  const failed=p.w.pfShowTasks();await tick();pending[5].resolve({ok:false,status:502,json:async()=>({error:'测试网络异常'})});await failed;
+  assert.match(doc.getElementById('pfHistoryMessage').textContent,/测试网络异常/);
+  assert.deepEqual(p.errors,[]);
+ }finally{p.dom.window.close();}
+});
+
+uiTest('image catalog import recognizes web and plus variants while preserving manually configured models',async()=>{
+ const p=await page({preview:false,admin:true});
+ try{
+  await p.w.pfOpenSettings();const doc=p.w.document;
+  doc.getElementById('pfImageModels').value='my-image-model\ncustom-manual-model';
+  const expected=['web-image-auto','codex-gpt-image-2.6','gpt-image-2.6','gpt-image-2.6-flare','gpt-image-2.6-sunburst','plus-codex-gpt-image-2','plus-codex-gpt-image-2.6','plus-gpt-image-2.6','plus-gpt-image-2.6-flare','plus-gpt-image-2.6-sunburst'];
+  p.w.pfApi=async()=>({ok:true,models:[...expected,'gpt-6','plus-gpt-6','unrelated-auto','gemini-3.1-flash-image']});
+  await p.w.pfImportModels();const selected=doc.getElementById('pfImageModels').value.split('\n');
+  for(const model of expected)assert.ok(selected.includes(model),'missing '+model);
+  assert.ok(selected.includes('custom-manual-model'));assert.ok(selected.includes('my-image-model'));assert.ok(selected.includes('gemini-3.1-flash-image'));
+  assert.ok(!selected.includes('gpt-6'));assert.ok(!selected.includes('unrelated-auto'));assert.equal(new Set(selected).size,selected.length);
+  p.w.pfSyncState({imageModels:selected});
+  for(const model of expected){p.run('applyModel(findModelByBaseValue('+JSON.stringify(model)+',"gpt25").model)');doc.getElementById('prompt').value='白色背景上的陶瓷杯';assert.equal(p.w.buildQueueTask().payload.model,model);}
+  assert.deepEqual(p.errors,[]);
+ }finally{p.dom.window.close();}
+});
 
 uiTest('member deletion confirms the target, protects self and restores controls after errors',async()=>{
   const p=await page({preview:false,admin:true});
@@ -189,7 +390,7 @@ uiTest('sixteen language options persist per account and remain pinned to normal
     saved=p.w.localStorage.getItem('pf_output_language:test-admin');assert.equal(saved,'ar');
     p.w.pfSyncState({user:{id:'other-user',name:'Member',role:'member'}});assert.equal(doc.getElementById('outputLanguage').value,'ja');
     p.w.pfSyncState({user:{id:'test-admin',name:'Admin',role:'admin'}});assert.equal(doc.getElementById('outputLanguage').value,'ar');
-    p.w.pfApi=async()=>({tasks:[{id:'stored',status:'completed',prompt:'只换装',owner_name:'Admin',model:'my-image-model',size:'768x1024',target_platform:'independent',output_language:'pt-BR',result_ids:[]}]});
+    p.w.pfApi=async()=>({pagination:{total:1,page:1,pages:1},filters:{members:[],models:[]},tasks:[{id:'stored',status:'completed',prompt:'只换装',owner_name:'Admin',model:'my-image-model',size:'768x1024',target_platform:'independent',output_language:'pt-BR',result_ids:[]}]});
     await p.w.pfShowTasks();assert.match(doc.getElementById('pfTeamBody').textContent,/语言要求：巴西葡萄牙语/);assert.match(doc.getElementById('pfTeamBody').textContent,/目标平台：独立站/);assert.deepEqual(p.errors,[]);
   }finally{p.dom.window.close();}
   const restored=await page({preview:false,admin:true,languagePreference:saved});try{assert.equal(restored.w.document.getElementById('outputLanguage').value,'ar');}finally{restored.dom.window.close();}
@@ -564,13 +765,17 @@ uiTest('login is required on home; original settings modal uses server configura
   }finally{p.dom.window.close();}
 });
 
-uiTest('history failure does not publish missing images; data URLs do not enter metadata or trigger deletion',async()=>{
+uiTest('new history keeps media pointers only, reads legacy images and disables automatic folder copies',async()=>{
   const p=await page();try{
-    p.run('historyImageDB={}');p.w.putHistoryImage=async()=>false;
+    let writes=0,deletes=0;p.w.putHistoryImage=async()=>{writes++;return true;};p.w.delHistoryImage=async()=>{deletes++;};
     assert.equal(await p.w.saveToHistory({imageData:'data:image/png;base64,AAAA',sourceUrl:'data:image/png;base64,AAAA'}),'');assert.equal(p.w.localStorage.getItem('pf_history'),null);
-    p.w.putHistoryImage=async()=>true;
-    await p.w.saveToHistory({imageData:'data:image/png;base64,AAAA',sourceUrl:'data:image/png;base64,AAAA',prompt:'saved'});
+    const id=await p.w.saveToHistory({imageData:'data:image/png;base64,AAAA',sourceUrl:'http://127.0.0.1:4187/media/test-result',prompt:'saved',references:['data:image/png;base64,BBBB']});
     const saved=p.w.localStorage.getItem('pf_history');assert.ok(saved.includes('saved'));assert.ok(!saved.includes('data:image'));p.w.clearLegacyHeavyCacheForLightMode();assert.equal(p.w.localStorage.getItem('pf_history'),saved);
+    assert.equal(writes,0);assert.equal(deletes,0);assert.equal(await p.w.getHistoryImage(id),'/media/test-result');
+    await p.w.initHistoryImageDB();await new Promise(resolve=>{const tx=p.w.historyImageDB.transaction('images','readwrite');tx.objectStore('images').put('legacy-pixels','old-result');tx.oncomplete=resolve;});
+    assert.equal(await p.w.getHistoryImage('old-result'),'legacy-pixels');
+    p.w.autoSaveEnabled=true;await p.w.initAutoSave();assert.equal(p.w.autoSaveEnabled,false);
+    assert.equal(p.w.document.getElementById('selectFolderBtn').disabled,true);assert.equal(await p.w.autoSaveImageToFolder('data:image/png;base64,AAAA',{},[],0),false);
   }finally{p.dom.window.close();}
 });
 
@@ -598,13 +803,13 @@ uiTest('node card shows saved configuration, checks on demand and resets after e
   }finally{p.dom.window.close();}
 });
 
-uiTest('batch folder save handles data URL input and saves metadata after both images',async()=>{
+uiTest('previously configured output folders receive no automatic image or metadata copies',async()=>{
   const p=await page();try{
     const written=[];const folder={getFileHandle:async name=>({createWritable:async()=>({write:async data=>written.push({name,data}),close:async()=>{}})})};
     p.w.testFolder=folder;p.run('autoSaveDirectoryHandle={queryPermission:async()=>"granted"};autoSaveInputDirHandle=testFolder;autoSaveOutputDirHandle=testFolder;autoSaveInfoDirHandle=testFolder;');
     p.w.fetch=async()=>({blob:async()=>new Blob(['test'],{type:'image/png'})});
-    assert.equal(await p.w.autoSaveImageToFolder('data:image/png;base64,AAAA',{prompt:'sample'},['data:image/png;base64,AAAA'],0),true);
-    assert.equal(written.length,3);assert.ok(written[1].data instanceof Blob);assert.match(written[2].name,/\.txt$/);
+    assert.equal(await p.w.autoSaveImageToFolder('data:image/png;base64,AAAA',{prompt:'sample'},['data:image/png;base64,AAAA'],0),false);
+    assert.equal(written.length,0);
   }finally{p.dom.window.close();}
 });
 
@@ -705,6 +910,45 @@ uiTest('catalog checks show actual generation history separately instead of clai
   }finally{p.dom.window.close();}
 });
 
+uiTest('local catalog throttling is distinct from a broken upstream on primary and pool cards',async()=>{
+  const p=await page({preview:false,admin:true});try{
+    const doc=p.w.document;
+    p.w.pfSyncState({imageNodes:[{id:'second-node',name:'Second',baseUrl:'https://second.example.test/v1',hasKey:true,enabled:true,editEnabled:true,imageModels:['my-image-model']}]});
+    p.w.fetch=async()=>({ok:false,status:429,json:async()=>({error:'已达到面板操作频率限制，请在 35 秒后重试。',code:'LOCAL_RATE_LIMIT',retryAfterSeconds:35})});
+    await p.w.pfCheckNode();
+    assert.equal(doc.getElementById('pfNodeBadge').textContent,'检测限流');
+    assert.match(doc.getElementById('pfNodeNotice').textContent,/未请求上游/);
+    assert.match(doc.getElementById('pfNodeNotice').textContent,/35 秒/);
+    await p.w.pfCheckPoolNode('second-node');
+    assert.equal(doc.querySelector('#pfNodePoolList .pf-node-badge').textContent,'检测限流');
+    assert.match(doc.getElementById('pfNodePoolList').textContent,/35 秒/);
+    // An upstream failure must not be relabelled as the panel's local limiter.
+    p.w.fetch=async()=>({ok:true,status:200,json:async()=>({ok:false,status:429,message:'上游接口返回 HTTP 429'})});
+    await p.w.pfCheckNode();assert.equal(doc.getElementById('pfNodeBadge').textContent,'连接异常');
+    assert.match(doc.getElementById('pfNodeNotice').textContent,/HTTP 429/);assert.deepEqual(p.errors,[]);
+  }finally{p.dom.window.close();}
+});
+
+uiTest('model imports and primary catalog checks share an in-flight guard and recover after errors',async()=>{
+  const p=await page({preview:false,admin:true});try{
+    await p.w.pfOpenSettings();const doc=p.w.document,calls=[];let finish;
+    p.w.fetch=async url=>{calls.push(url);return new Promise(resolve=>finish=resolve);};
+    const imported=p.w.pfImportModels();
+    assert.equal(doc.querySelector('[data-team-action="import-models"]').disabled,true);
+    assert.equal(doc.getElementById('pfNodeCheck').disabled,true);
+    await p.w.pfCheckNode();await p.w.pfImportModels();assert.equal(calls.length,1);
+    finish({ok:false,status:429,json:async()=>({error:'面板检测频率限制，请在 35 秒后重试',code:'LOCAL_RATE_LIMIT',retryAfterSeconds:35})});await imported;
+    assert.equal(doc.getElementById('pfNodeBadge').textContent,'检测限流');
+    assert.equal(doc.querySelector('[data-team-action="import-models"]').disabled,false);
+    assert.equal(doc.getElementById('pfNodeCheck').disabled,false);
+    const checked=p.w.pfCheckNode();await p.w.pfImportModels();assert.equal(calls.length,2);
+    assert.equal(doc.querySelector('[data-team-action="import-models"]').disabled,true);
+    finish({ok:true,status:200,json:async()=>({ok:true,status:200,modelFound:true,models:['my-image-model'],message:'模型目录可访问'})});await checked;
+    assert.equal(doc.querySelector('[data-team-action="import-models"]').disabled,false);
+    assert.equal(doc.getElementById('pfNodeBadge').textContent,'目录正常');assert.deepEqual(p.errors,[]);
+  }finally{p.dom.window.close();}
+});
+
 uiTest('admin imports only image models into settings without silently saving them',async()=>{
   const p=await page({preview:false,admin:true});try{
     await p.w.pfOpenSettings();const calls=[];p.w.pfApi=async(url,options)=>{calls.push({url,...options});return {ok:true,models:['gpt-5.6','codex-gpt-5.6','auto','gpt-image-2','gpt-image-2.5-sunburst','codex-gpt-image-2','gemini-3.1-flash-image']};};
@@ -765,6 +1009,68 @@ uiTest('node pool is collapsed below the image model and administrators can insp
     form.elements.apiKey.value='replacement-test-secret';form.elements.name.value='Updated node';await p.w.pfSaveNodeForm(form);assert.equal(calls.at(-1).body.apiKey,'replacement-test-secret');assert.equal(form.elements.apiKey.value,'');assert.equal(p.w.localStorage.getItem('pf_api_key'),null);
     doc.querySelector('[data-node-toggle="second-node"]').click();await tick();assert.equal(calls.at(-1).body.enabled,false);assert.equal(fold.open,true);assert.match(doc.getElementById('pfNodePoolList').textContent,/已停用/);
     p.w.pfSyncState({user:{id:'member',name:'成员',role:'member'}});assert.equal(doc.querySelector('[data-node-edit]'),null);assert.equal(doc.getElementById('pfNodeAdd').hidden,true);assert.deepEqual(p.errors,[]);
+  }finally{p.dom.window.close();}
+});
+
+uiTest('output format picker shows GIF fields and freezes options into queued payloads',async()=>{
+ const p=await page({preview:false,admin:true});try{
+  const d=p.w.document,select=d.getElementById('pfOutputFormat');assert.equal(select.value,'auto');assert.equal(d.getElementById('pfGifSettings').hidden,true);
+  select.value='gif';select.dispatchEvent(new p.w.Event('change'));d.getElementById('pf_frame_count').value='8';d.getElementById('pf_frame_duration_ms').value='120';d.getElementById('prompt').value='动态商品展示';
+  assert.equal(d.getElementById('pfGifSettings').hidden,false);const task=p.w.buildQueueTask();assert.equal(task.payload.output_format,'gif');assert.equal(task.payload.frame_count,'8');
+  select.value='png';select.dispatchEvent(new p.w.Event('change'));assert.equal(task.payload.output_format,'gif');assert.equal(p.w.pfOutputOptions().frame_count,undefined);assert.deepEqual(p.errors,[]);
+ }finally{p.dom.window.close();}
+});
+
+uiTest('node model sync previews catalog choices, preserves old models and saves only confirmed selections',async()=>{
+  const p=await page({preview:false,admin:true,defaultModel:'gpt-image-2',imageModels:['gpt-image-2']});try{
+    const doc=p.w.document,nodes=[{id:'primary',name:'主节点',baseUrl:'https://primary.example.test/v1',hasKey:true,enabled:true,editEnabled:true,imageModels:['gpt-image-2']},{id:'second-node',name:'Kejidao',baseUrl:'https://second.example.test/v1',hasKey:true,enabled:true,editEnabled:true,imageModels:['gpt-image-2','old-custom']}];
+    p.w.pfSyncState({baseUrl:nodes[0].baseUrl,imageNodes:nodes});
+    assert.ok(doc.querySelector('[data-node-sync="primary"]'));assert.ok(doc.querySelector('[data-node-sync="second-node"]'));
+    const calls=[],version='a'.repeat(64);
+    p.w.pfApi=async(url,options)=>{calls.push({url,...options});if(url.endsWith('/check'))return {ok:true,status:200,models:['gpt-image-2','gpt-image-2.6','web-image-auto','painter-v9','gpt-6','<script>'],configVersion:version};
+      assert.equal(url,'/api/settings/nodes/second-node/models');nodes[1].imageModels.push(...options.body.models);return {imageNodes:nodes,imageModels:['gpt-image-2',...nodes[1].imageModels],model:'gpt-image-2',addedCount:options.body.models.length};};
+    doc.querySelector('[data-node-sync="second-node"]').click();await tick();
+    assert.equal(calls.length,1);assert.equal(calls[0].url,'/api/settings/nodes/second-node/check');
+    const form=doc.getElementById('pfNodeSyncForm');assert.ok(form);assert.match(form.textContent,/目录|账号/);assert.equal(form.querySelector('script'),null);
+    const choices=[...form.querySelectorAll('input[name="models"]')];
+    assert.ok(!choices.some(input=>input.value==='gpt-image-2'));
+    assert.equal(choices.find(input=>input.value==='gpt-image-2.6').checked,true);assert.equal(choices.find(input=>input.value==='web-image-auto').checked,true);
+    assert.equal(choices.find(input=>input.value==='gpt-6').checked,false);choices.find(input=>input.value==='painter-v9').checked=true;
+    form.dispatchEvent(new p.w.Event('submit',{bubbles:true,cancelable:true}));await tick();
+    assert.equal(calls.length,2);assert.equal(calls[1].body.configVersion,version);
+    assert.deepEqual(Array.from(calls[1].body.models),['gpt-image-2.6','web-image-auto','painter-v9']);
+    assert.ok(!JSON.stringify(calls).includes('apiKey'));assert.ok(nodes[1].imageModels.includes('old-custom'));assert.equal(nodes[0].imageModels.length,1);assert.deepEqual(p.errors,[]);
+  }finally{p.dom.window.close();}
+});
+
+uiTest('stale catalog responses are ignored and members do not see model-sync controls',async()=>{
+  const p=await page({preview:false,admin:true});try{
+    const doc=p.w.document,nodes=[{id:'second-node',name:'Node',baseUrl:'https://second.example.test/v1',hasKey:true,enabled:true,editEnabled:true,imageModels:['my-image-model']}];
+    p.w.pfSyncState({imageNodes:nodes});let finish;
+    p.w.pfApi=()=>new Promise(r=>finish=r);doc.querySelector('[data-node-sync="second-node"]').click();await tick();
+    p.w.pfSyncState({user:{id:'member',name:'成员',role:'member'}});finish({ok:true,models:['gpt-image-2.6'],configVersion:'b'.repeat(64)});await tick();
+    assert.equal(doc.getElementById('pfNodeSyncForm'),null);assert.equal(doc.querySelector('[data-node-sync="second-node"]'),null);assert.equal(doc.querySelector('[data-node-sync="primary"]').hidden,true);assert.deepEqual(p.errors,[]);
+  }finally{p.dom.window.close();}
+});
+
+uiTest('a late model catalog does not replace another dialog or its unsaved edits',async()=>{
+  const p=await page({preview:false,admin:true});try{
+    const doc=p.w.document,nodes=[{id:'second-node',name:'Node',baseUrl:'https://second.example.test/v1',hasKey:true,enabled:true,editEnabled:true,imageModels:['my-image-model']}];
+    p.w.pfSyncState({imageNodes:nodes});let finish;
+    p.w.pfApi=()=>new Promise(r=>finish=r);doc.querySelector('[data-node-sync="second-node"]').click();await tick();
+    p.w.pfEditPoolNode('second-node');const edit=doc.getElementById('pfNodeForm');edit.elements.name.value='Unsaved name';
+    finish({ok:true,models:['gpt-image-2.6'],configVersion:'a'.repeat(64)});await tick();
+    assert.equal(doc.getElementById('pfNodeSyncForm'),null);assert.equal(doc.getElementById('pfNodeForm'),edit);assert.equal(edit.elements.name.value,'Unsaved name');assert.deepEqual(p.errors,[]);
+  }finally{p.dom.window.close();}
+});
+
+uiTest('model sync reports a catalog error without opening a preview and permits a later retry',async()=>{
+  const p=await page({preview:false,admin:true});try{
+    const doc=p.w.document,nodes=[{id:'second-node',name:'Node',baseUrl:'https://second.example.test/v1',hasKey:true,enabled:true,editEnabled:true,imageModels:['my-image-model']}];
+    p.w.pfSyncState({imageNodes:nodes});let calls=0;p.w.pfApi=async()=>{calls++;throw new Error('上游目录读取失败');};
+    doc.querySelector('[data-node-sync="second-node"]').click();await tick();
+    assert.equal(doc.getElementById('pfNodeSyncForm'),null);assert.match(doc.getElementById('pfNodePoolList').textContent,/上游目录读取失败/);assert.equal(doc.querySelector('[data-node-sync="second-node"]').disabled,false);
+    doc.querySelector('[data-node-sync="second-node"]').click();await tick();assert.equal(calls,2);assert.deepEqual(p.errors,[]);
   }finally{p.dom.window.close();}
 });
 

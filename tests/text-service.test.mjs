@@ -4,7 +4,7 @@ import { mkdtemp,rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createApplication } from '../server.mjs';
-import { optimizeCompatiblePrompt } from '../lib/provider.mjs';
+import { optimizeCompatiblePrompt,writeCompatiblePrompt,planCompatiblePrompt } from '../lib/provider.mjs';
 import { checkTextUpstreamUrl,checkUpstreamUrl,safeTextRequest } from '../lib/security.mjs';
 
 test('text HTTP transport accepts public custom ports while private targets and image HTTP stay blocked',async()=>{
@@ -67,4 +67,31 @@ test('independent text settings keep image credentials separate and enforce admi
 test('text adapter sends a non-streaming request with the configured timeout',async()=>{
   let sent;const output=await optimizeCompatiblePrompt({base_url:'http://8.8.8.8:8788/v1',apiKey:'test-only-key',text_model:'deepseek-v4.1-flash',text_timeout:90},'陶瓷杯',async(url,options)=>{sent={url,...options};return {status:200,body:Buffer.from(JSON.stringify({choices:[{message:{content:'白底陶瓷杯'}}]}))};});
   assert.equal(output,'白底陶瓷杯');assert.equal(sent.url,'http://8.8.8.8:8788/v1/chat/completions');assert.equal(sent.timeout,90000);assert.ok(sent.signal);assert.equal(JSON.parse(sent.body).stream,false);
+});
+
+test('account restriction 403/11140 is actionable across text entry points without retrying or exposing credentials',async()=>{
+  const config={base_url:'https://text.example.test/v1',apiKey:'private-test-key',text_model:'text-model'};
+  const context={creativeGoal:'marketing'},refs=[{role:'reference',mime:'image/png',data:Buffer.from('fixture-only')}];
+  const entryPoints=[
+    request=>optimizeCompatiblePrompt(config,'商品主图',request,context),
+    request=>writeCompatiblePrompt(config,'商品主图',refs,context,request),
+    request=>planCompatiblePrompt(config,'商品主图',refs,context,request)
+  ];
+  for(const payload of [
+    {error:{message:'upstream 403: '+JSON.stringify({code:11140,displayMsg:{en:'Your account has been restricted due to unusual activity'}})+' Bearer '+config.apiKey}},
+    {code:11140,msg:'request illegal'},
+    {error:{code:11140,message:'request illegal'}}
+  ])for(const invoke of entryPoints){
+    let calls=0;
+    await assert.rejects(invoke(async()=>{calls++;return {status:403,body:Buffer.from(JSON.stringify(payload))};}),error=>{
+      assert.match(error.message,/账号受限（11140）/);
+      assert.match(error.message,/管理端/);assert.match(error.message,/申诉|解限/);
+      assert.doesNotMatch(error.message,/private-test-key|upstream 403:|请核对模型和接口权限/);
+      return true;
+    });
+    assert.equal(calls,1);
+  }
+  await assert.rejects(optimizeCompatiblePrompt(config,'商品主图',async()=>({status:403,body:Buffer.from(JSON.stringify({error:{message:'Invalid API key'}}))})),error=>{
+    assert.match(error.message,/Invalid API key/);assert.doesNotMatch(error.message,/账号受限/);return true;
+  });
 });

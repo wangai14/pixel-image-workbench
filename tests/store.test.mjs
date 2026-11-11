@@ -48,3 +48,24 @@ test('read-only diagnostics never initialize missing databases or regenerate mis
     assert.throws(()=>openStoreReadOnly(path.join(directory,'no-key')));assert.equal(existsSync(path.join(directory,'no-key','.master-key')),false);
   });
 });
+
+test('version 10 databases gain the plan library without changing accounts, settings, assets, completed tasks or keys',async()=>{
+  await temporaryStore(async directory=>{
+    let store=openStore(directory);const db=store.db,created='2026-11-04T00:00:00.000Z';
+    db.prepare('INSERT INTO users(id,email,name,password,role,created_at) VALUES(?,?,?,?,?,?)').run('owner','migrate@example.test','Owner','fixture-only','admin',created);
+    db.prepare("UPDATE settings SET team_name=? WHERE id=1").run('迁移前团队');
+    db.prepare('INSERT INTO assets(id,name,mime,ext,width,height,bytes,owner_id,kind,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)').run('asset','测试图','image/png','png',1,1,1,'owner','upload',created);
+    db.prepare('INSERT INTO tasks(id,prompt,model,size,reference_ids,status,owner_id,result_ids,created_at,request_key) VALUES(?,?,?,?,?,?,?,?,?,?)').run('done','测试提示词','fixture-model','auto','["asset"]','completed','owner','[]',created,'fixture-key');
+    db.exec('DROP TABLE prompt_plan_versions; DROP TABLE prompt_plans; PRAGMA user_version=10;');
+    const before=Object.fromEntries(['users','settings','assets','tasks'].map(name=>[name,db.prepare('SELECT * FROM '+name+' ORDER BY id').all()]));const key=Buffer.from(store.key);db.close();
+    store=openStore(directory);
+    try{
+      assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,11);
+      assert.deepEqual(store.key,key);
+      for(const name of ['users','settings','assets','tasks'])assert.deepEqual(store.db.prepare('SELECT * FROM '+name+' ORDER BY id').all(),before[name]);
+      assert.equal(store.db.prepare('SELECT count(*) n FROM prompt_plans').get().n,0);
+      assert.equal(store.db.prepare('SELECT count(*) n FROM prompt_plan_versions').get().n,0);
+      assert.deepEqual(store.db.prepare('PRAGMA foreign_key_check').all(),[]);
+    }finally{store.db.close();}
+  });
+});
