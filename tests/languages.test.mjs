@@ -85,7 +85,7 @@ test('migrating existing tasks does not impose Japanese or change prior platform
     try{
       const task=store.db.prepare('SELECT prompt,target_platform,output_language,status FROM tasks WHERE id=?').get('old-task');
       assert.deepEqual({...task},{prompt:'保留英文，不添加新文字',target_platform:'amazon',output_language:'',status:'completed'});
-      assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,11);
+      assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,12);
     }finally{store.db.close();}
   });
 });

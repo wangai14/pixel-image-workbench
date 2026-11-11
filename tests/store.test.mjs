@@ -60,7 +60,7 @@ test('version 10 databases gain the plan library without changing accounts, sett
     const before=Object.fromEntries(['users','settings','assets','tasks'].map(name=>[name,db.prepare('SELECT * FROM '+name+' ORDER BY id').all()]));const key=Buffer.from(store.key);db.close();
     store=openStore(directory);
     try{
-      assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,11);
+      assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,12);
       assert.deepEqual(store.key,key);
       for(const name of ['users','settings','assets','tasks'])assert.deepEqual(store.db.prepare('SELECT * FROM '+name+' ORDER BY id').all(),before[name]);
       assert.equal(store.db.prepare('SELECT count(*) n FROM prompt_plans').get().n,0);

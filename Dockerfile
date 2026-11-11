@@ -10,4 +10,4 @@ RUN mkdir -p /app/data && chown node:node /app/data
 USER node
 VOLUME ["/app/data"]
 EXPOSE 4187
-CMD ["node", "server.mjs"]
+CMD ["node", "--disable-warning=ExperimentalWarning", "server.mjs"]

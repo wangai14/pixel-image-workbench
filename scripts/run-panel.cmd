@@ -20,7 +20,7 @@ if not errorlevel 1 (
 )
 
 echo [%STAMP% %TIME%] starting PixelForge...>> "%LOGDIR%\server.log"
-node --env-file-if-exists=.env server.mjs >> "%LOGDIR%\server.log" 2>> "%LOGDIR%\server-error.log"
+node --disable-warning=ExperimentalWarning --env-file-if-exists=.env server.mjs >> "%LOGDIR%\server.log" 2>> "%LOGDIR%\server-error.log"
 rem Capture node's exit code first: the echo below resets %errorlevel% to 0,
 rem and the scheduler only restarts the task when the wrapper reports a failure.
 set "RC=%errorlevel%"

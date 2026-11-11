@@ -1,8 +1,10 @@
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { readFile,writeFile,unlink } from 'node:fs/promises';
-import { randomUUID } from 'node:crypto';
+import { readFile,writeFile,unlink,stat } from 'node:fs/promises';
+import { randomUUID,createHash } from 'node:crypto';
+import { promisify } from 'node:util';
+import zlib from 'node:zlib';
 import { openStore } from './lib/store.mjs';
 import { token,digest,equal,hashPassword,verifyPassword,seal,unseal,checkUpstreamUrl,imageInfo } from './lib/security.mjs';
 import { generateCompatibleImage,optimizeCompatiblePrompt,writeCompatiblePrompt,planCompatiblePrompt,checkCompatibleService,checkCompatibleTextService } from './lib/provider.mjs';
@@ -16,7 +18,7 @@ import { normalizePromptPlan,compilePromptPlan } from './lib/prompt-plan.mjs';
 import { assertCreativeInputs } from './lib/creative-goals.mjs';
 import { submitSuiteTasks } from './lib/suite-tasks.mjs';
 import { createResultStorage } from './lib/result-storage.mjs';
-import {nodeHistory} from './lib/node-routing.mjs';
+import {nodeHistory,failureKind} from './lib/node-routing.mjs';
 import {taskHistory} from './lib/task-history.mjs';
 import {listPlans,readPlan,savePlan,deletePlan} from './lib/saved-plans.mjs';
 import {outputOptions} from './lib/output-options.mjs';
@@ -24,11 +26,23 @@ import {resultInfo} from './lib/result-info.mjs';
 import { imageNodes,availableImageNodes,allImageModels,imageNodeViews,selectImageNode,updatedImageNodes } from './lib/image-nodes.mjs';
 
 const root=path.dirname(fileURLToPath(import.meta.url));
+const gzip=promisify(zlib.gzip);
 const now=()=>new Date().toISOString();
 const fail=(status,message)=>{throw Object.assign(new Error(message),{status});};
 const text=(value,max=200)=>typeof value==='string'?value.trim().slice(0,max):'';
 const userView=u=>({id:u.id,email:u.email,name:u.name,role:u.role,disabled:!!u.disabled});
 async function bytes(req,max=16*1024*1024){const chunks=[];let length=0;for await(const chunk of req){length+=chunk.length;if(length>max)fail(413,'文件过大，请控制在 12 MB 以内');chunks.push(chunk);}return Buffer.concat(chunks);}
+// Page files read once, compressed once, and reloaded when the file on disk changes (e.g. after a rebuild).
+const staticFiles=new Map();
+async function staticFile(filename){
+  const file=path.join(root,'public',filename),info=await stat(file),cached=staticFiles.get(filename);
+  if(cached&&cached.mtimeMs===info.mtimeMs&&cached.size===info.size)return cached;
+  const raw=await readFile(file),hash=createHash('sha256').update(raw).digest('base64url').slice(0,22);
+  const entry={mtimeMs:info.mtimeMs,size:info.size,raw,gzip:await gzip(raw),etag:'"'+hash+'"',etagGzip:'"'+hash+'-gz"'};
+  staticFiles.set(filename,entry);return entry;
+}
+// Unexpected errors go to the error log in full; credentials that may appear in a message are masked.
+const logError=(label,error)=>console.error('['+new Date().toISOString()+'] [PixelRoom] '+label+'\n'+String(error?.stack||error).replace(/Bearer\s+[^\s"']+/gi,'Bearer [hidden]').slice(0,4000));
 async function body(req){try{return JSON.parse((await bytes(req,128*1024)).toString('utf8'));}catch(e){if(e.status)throw e;fail(400,'请求内容无效');}}
 
 export function createApplication(options={}){
@@ -76,7 +90,7 @@ export function createApplication(options={}){
     if(controller.signal.aborted)return;
     const asset=results.save(data,'生成结果 · '+task.prompt.slice(0,30),task.owner_id);
     db.prepare("UPDATE tasks SET status='completed',result_ids=?,finished_at=?,error='' WHERE id=? AND status='running'").run(JSON.stringify([asset.id]),now(),task.id);
-  }catch(e){if(!controller.signal.aborted){const state=e.definitive?'failed':'uncertain';let message=String(e.message||'生成失败');if(secret)message=message.split(secret).join('[已隐藏]');db.prepare('UPDATE tasks SET status=?,error=?,finished_at=? WHERE id=? AND status=\'running\'').run(state,message.slice(0,700),now(),task.id);}}
+  }catch(e){if(!controller.signal.aborted){const state=e.definitive?'failed':'uncertain';let message=String(e.message||'生成失败');if(secret)message=message.split(secret).join('[已隐藏]');db.prepare('UPDATE tasks SET status=?,error=?,error_kind=?,finished_at=? WHERE id=? AND status=\'running\'').run(state,message.slice(0,700),failureKind(e),now(),task.id);}}
   finally{active.delete(task.id);if(!stopped)pump();}}
   function pump(){if(stopped)return;while(active.size<concurrency){const next=db.prepare("SELECT * FROM tasks WHERE status='waiting' ORDER BY created_at LIMIT 1").get();if(!next)break;db.prepare("UPDATE tasks SET status='running',started_at=? WHERE id=? AND status='waiting'").run(now(),next.id);const controller=new AbortController();active.set(next.id,controller);void run(next,controller);}}
   const server=http.createServer(async(req,res)=>{
@@ -279,15 +293,27 @@ export function createApplication(options={}){
       if(p==='/api/account/password'&&method==='POST'){const b=await body(req);auditRate('password:'+u.id,10);if(!await verifyPassword(b.currentPassword,u.password))fail(400,'当前密码不正确');const hashed=await hashPassword(b.newPassword);db.prepare('UPDATE users SET password=? WHERE id=?').run(hashed,u.id);db.prepare('DELETE FROM sessions WHERE user_id=?').run(u.id);return send(res,200,{csrf:setSession(res,u,secureCookie)});}
       const files={'/':'pixelforge.html','/preview':'pixelforge.html','/pixelforge.js':'pixelforge.js','/pixelforge.css':'pixelforge.css','/pf-team.js':'pf-team.js','/pf-goals.js':'pf-goals.js','/pf-team.css':'pf-team.css','/pf-actions.js':'pf-actions.js','/favicon.svg':'favicon.svg'};
       if(method==='GET'&&files[p]){const filename=files[p];
-        if(filename==='pixelforge.html')res.setHeader('Content-Security-Policy',"default-src 'self'; script-src 'self'; script-src-attr 'none'; style-src 'self' 'unsafe-inline' https://cdnjs.cloudflare.com; font-src 'self' https://cdnjs.cloudflare.com; img-src 'self' blob: data:; connect-src 'self' blob: data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'");res.setHeader('Content-Type',filename.endsWith('.js')?'text/javascript; charset=utf-8':filename.endsWith('.css')?'text/css; charset=utf-8':filename.endsWith('.svg')?'image/svg+xml':'text/html; charset=utf-8');res.end(await readFile(path.join(root,'public',filename)));return;}
+        if(filename==='pixelforge.html')res.setHeader('Content-Security-Policy',"default-src 'self'; script-src 'self'; script-src-attr 'none'; style-src 'self' 'unsafe-inline' https://cdnjs.cloudflare.com; font-src 'self' https://cdnjs.cloudflare.com; img-src 'self' blob: data:; connect-src 'self' blob: data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'");res.setHeader('Content-Type',filename.endsWith('.js')?'text/javascript; charset=utf-8':filename.endsWith('.css')?'text/css; charset=utf-8':filename.endsWith('.svg')?'image/svg+xml':'text/html; charset=utf-8');
+        // Page files are public and identical for everyone: let the browser keep them and revalidate
+        // with the ETag on every load (304 when unchanged), and compress what does get sent.
+        const entry=await staticFile(filename),compressed=/\bgzip\b/.test(String(req.headers['accept-encoding']||''));
+        const etag=compressed?entry.etagGzip:entry.etag;
+        res.setHeader('Cache-Control','no-cache');res.setHeader('Vary','Accept-Encoding');res.setHeader('ETag',etag);
+        if(String(req.headers['if-none-match']||'').split(',').some(value=>value.trim().replace(/^W\//,'')===etag)){res.writeHead(304);res.end();return;}
+        if(compressed)res.setHeader('Content-Encoding','gzip');
+        res.end(compressed?entry.gzip:entry.raw);return;}
       fail(404,'页面或接口不存在');
-    }catch(e){if(!res.headersSent){const limited=e.code==='LOCAL_RATE_LIMIT';if(limited)res.setHeader('Retry-After',String(e.retryAfterSeconds));send(res,e.status||500,{error:e.status?e.message:'操作失败，请稍后重试',...(limited?{code:e.code,retryAfterSeconds:e.retryAfterSeconds}:{})});}else res.end();if(!e.status)console.error('[PixelRoom]',e.code||e.name);}
+    }catch(e){if(!res.headersSent){const limited=e.code==='LOCAL_RATE_LIMIT';if(limited)res.setHeader('Retry-After',String(e.retryAfterSeconds));send(res,e.status||500,{error:e.status?e.message:'操作失败，请稍后重试',...(limited?{code:e.code,retryAfterSeconds:e.retryAfterSeconds}:{})});}else res.end();if(!e.status)logError(req.method+' '+String(req.url).split('?')[0],e);}
   });
   server.requestTimeout=120000;server.headersTimeout=15000;
   return {server,store,pump,async close(){stopped=true;for(const c of active.values())c.abort();await new Promise(r=>server.close(r));while(active.size)await new Promise(r=>setTimeout(r,10));results.close();db.close();}};
 }
 
 if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.url)){
+  // A stray rejection is logged and the panel keeps serving; an uncaught exception leaves the process
+  // in an unknown state, so log it and exit non-zero for the scheduler, systemd or Docker to restart.
+  process.on('unhandledRejection',reason=>logError('unhandledRejection',reason));
+  process.on('uncaughtException',error=>{logError('uncaughtException',error);process.exit(1);});
   const app=createApplication();const host=process.env.HOST||'127.0.0.1',port=Number(process.env.PORT)||4187;
   app.server.listen(port,host,()=>{console.log('PixelForge: http://'+host+':'+port);app.pump();});
   for(const sig of ['SIGINT','SIGTERM'])process.on(sig,()=>{app.close().then(()=>process.exit(0));});
