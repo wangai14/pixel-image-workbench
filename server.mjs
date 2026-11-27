@@ -73,7 +73,7 @@ export function createApplication(options={}){
     try{return optimizationResult(await (options.optimize?options.optimize(service,prompt,context):optimizeCompatiblePrompt(service,prompt,undefined,context)),prompt);}
     catch(e){let message=String(e.message||'请核对服务配置');if(service.apiKey)message=message.split(service.apiKey).join('[已隐藏]');fail(502,'提示词优化失败：'+message.slice(0,500));}
   }
-  function taskView(t){const resultIds=typeof t.result_ids==='string'?JSON.parse(t.result_ids):t.result_ids;const a=resultIds.length?db.prepare('SELECT * FROM assets WHERE id=?').get(resultIds[0]):null;return {...t,reference_ids:typeof t.reference_ids==='string'?JSON.parse(t.reference_ids):t.reference_ids,result_ids:resultIds,...(a?{result_storage:a.storage,preview_expires_at:a.preview_expires_at,preview_available:results.view(a).previewAvailable}:{})};}
+  function taskView(t,detail=false){const {sent_prompt,owner_hidden,...summary}=t;const resultIds=typeof t.result_ids==='string'?JSON.parse(t.result_ids):t.result_ids;const a=resultIds.length?db.prepare('SELECT * FROM assets WHERE id=?').get(resultIds[0]):null;return {...summary,...(detail===true?{sent_prompt}:{}),reference_ids:typeof t.reference_ids==='string'?JSON.parse(t.reference_ids):t.reference_ids,result_ids:resultIds,...(a?{result_storage:a.storage,...(detail===true?{result_width:a.width,result_height:a.height,result_mime:a.mime}:{}),preview_expires_at:a.preview_expires_at,preview_available:results.view(a).previewAvailable}:{})};}
   const tasks=()=>db.prepare('SELECT t.*,u.name AS owner_name FROM tasks t JOIN users u ON u.id=t.owner_id ORDER BY t.created_at DESC LIMIT 200').all().map(taskView);
   function auditRate(id,max){db.prepare('DELETE FROM rate_limits WHERE expires<=?').run(Date.now());const row=db.prepare('SELECT * FROM rate_limits WHERE id=?').get(id);if(!row){db.prepare('INSERT INTO rate_limits VALUES(?,1,?)').run(id,Date.now()+15*60*1000);return;}if(row.count>=max){const retryAfterSeconds=Math.max(1,Math.ceil((row.expires-Date.now())/1000));throw Object.assign(new Error('已达到面板操作频率限制，请在 '+retryAfterSeconds+' 秒后重试；这不是上游接口鉴权失败。'),{status:429,code:'LOCAL_RATE_LIMIT',retryAfterSeconds});}db.prepare('UPDATE rate_limits SET count=count+1 WHERE id=?').run(id);}
   function send(res,status,data){res.writeHead(status,{'Content-Type':'application/json; charset=utf-8'});res.end(JSON.stringify(data));}
@@ -86,6 +86,7 @@ export function createApplication(options={}){
     secret=unseal(node.api_key,key);
     const refs=[];for(const id of JSON.parse(task.reference_ids)){const asset=db.prepare('SELECT * FROM assets WHERE id=? AND archived=0').get(id);if(!asset)throw Object.assign(new Error('参考素材已被移出素材库，请重新选择'),{definitive:true});const data=await results.read(asset,controller.signal);refs.push({...results.view(asset),...imageInfo(data),data});}
     const requestTask={...task,prompt:withOutputLanguagePrompt(withTargetPlatformPrompt(task.prompt,task.target_platform),task.output_language)};
+    db.prepare("UPDATE tasks SET sent_prompt=? WHERE id=? AND status='running'").run(requestTask.prompt,task.id);
     const data=await generate({base_url:node.base_url,apiKey:secret,edit_enabled:node.edit_enabled,protocol:node.protocol||'auto',model:task.model,result_storage:'upstream'},requestTask,refs,controller.signal);
     if(controller.signal.aborted)return;
     const asset=results.save(data,'生成结果 · '+task.prompt.slice(0,30),task.owner_id);
@@ -129,7 +130,7 @@ export function createApplication(options={}){
       if(p==='/api/assets'&&method==='POST'){const data=await bytes(req,12*1024*1024);let name;try{name=decodeURIComponent(req.headers['x-file-name']||'图片');}catch{fail(400,'文件名无效');}return send(res,201,{asset:await saveAsset(data,name,u.id,'upload')});}
       if(/^\/media\/[\w-]+$/.test(p)&&method==='GET'){const a=db.prepare('SELECT * FROM assets WHERE id=?').get(p.split('/')[2]);if(!a)fail(404,'素材不存在');const data=await results.read(a),info=resultInfo(data);res.setHeader('Content-Type',info.mime);if(info.ext==='svg')res.setHeader('Content-Security-Policy',"sandbox; default-src 'none'; style-src 'unsafe-inline'");if(url.searchParams.has('download'))res.setHeader('Content-Disposition',"attachment; filename*=UTF-8''"+encodeURIComponent(a.name+'.'+info.ext));res.end(data);return;}
       if(/^\/api\/tasks\/[\w-]+$/.test(p)&&method==='GET'){
-        const task=db.prepare('SELECT t.*,u.name AS owner_name FROM tasks t JOIN users u ON u.id=t.owner_id WHERE t.id=?').get(p.split('/')[3]);if(!task)fail(404,'任务不存在');return send(res,200,{task:taskView(task)});
+        const task=db.prepare('SELECT t.*,u.name AS owner_name FROM tasks t JOIN users u ON u.id=t.owner_id WHERE t.id=?').get(p.split('/')[3]);if(!task)fail(404,'任务不存在');return send(res,200,{task:taskView(task,true)});
       }
       if(p==='/api/prompt-optimize'&&method==='POST'){
         const c=config();if(!textConfigured(c))fail(409,'请由管理员配置提示词优化模型');const b=await body(req);
@@ -178,7 +179,13 @@ export function createApplication(options={}){
         if(method==='POST'){auditRate('save-plan:'+u.id,40);return send(res,200,savePlan(db,u,await body(req),id));}
         if(method==='DELETE')return send(res,200,deletePlan(db,u,id));
       }
-      if(p==='/api/tasks'&&method==='GET')return send(res,200,{...(url.search?taskHistory(db,url.searchParams,taskView):{tasks:tasks()}),...publicConfig()});
+      if(p==='/api/tasks'&&method==='GET')return send(res,200,{...(url.search?taskHistory(db,url.searchParams,taskView,u.id):{tasks:tasks()}),...publicConfig()});
+      if(p==='/api/tasks/history-visibility'&&method==='POST'){
+        const b=await body(req);
+        if(typeof b.hidden!=='boolean'||!Array.isArray(b.ids)||!b.ids.length||b.ids.length>100||b.ids.some(id=>typeof id!=='string'||!/^[-\w]{1,80}$/.test(id)))fail(400,'请选择本页任务');
+        const changed=db.prepare("UPDATE tasks SET owner_hidden=? WHERE owner_id=? AND status IN ('completed','failed','cancelled') AND id IN ("+b.ids.map(()=>'?').join(',')+")").run(Number(b.hidden),u.id,...b.ids).changes;
+        return send(res,200,{changed});
+      }
       if(p==='/api/tasks/suite'&&method==='POST'){
         const result=submitSuiteTasks(db,config(),u.id,await body(req),{auditRate,randomNodeIndex:options.randomNodeIndex});
         send(res,result.alreadySubmitted?200:201,result);pump();return;

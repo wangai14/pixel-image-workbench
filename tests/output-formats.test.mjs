@@ -11,13 +11,15 @@ test('format tasks persist their options, use capable nodes, and serve original 
  try{
   const s=await post('/api/auth/setup',{name:'Test',email:'test@example.test',password:'test-password-only'});auth={Cookie:s.headers.get('set-cookie').split(';')[0],'X-CSRF-Token':s.data.csrf};
   await post('/api/settings',{baseUrl:'https://old.example.test/v1',apiKey:'old',model:'m'});
-  const body={model:'m',prompt:'test',size:'auto',output_format:'gif',frame_count:8,frame_duration_ms:120};
+  const body={outputLanguage:'ja',model:'m',prompt:'test',size:'auto',output_format:'gif',frame_count:8,frame_duration_ms:120};
   assert.equal((await post('/api/tasks',{...body,requestKey:randomUUID()})).status,409);
-  await post('/api/settings/nodes',{name:'format',baseUrl:'https://new.example.test/v1',apiKey:'new',imageModels:['m'],formatEnabled:true,enabled:true});
+  await post('/api/settings/nodes',{name:'format',baseUrl:'https://new.example.test/v1',apiKey:'new',imageModels:['m'],modelFormatRules:'m=gif,svg',formatEnabled:true,enabled:true});
+  assert.equal((await post('/api/tasks',{model:'m',prompt:'test',size:'auto',output_format:'webp',requestKey:randomUUID()})).status,409);
   for(const format of ['gif','svg']){
    const b=format==='gif'?body:{model:'m',prompt:'test',size:'auto',output_format:'svg'};const submitted=await post('/api/tasks',{...b,requestKey:randomUUID()});assert.equal(submitted.status,201);
    let task;for(let i=0;i<100;i++){task=(await(await fetch(base+'/api/tasks/'+submitted.data.id,{headers:auth})).json()).task;if(task.status==='completed')break;await new Promise(r=>setTimeout(r,5));}
    assert.equal(task.status,'completed');assert.equal(JSON.parse(task.output_options).output_format,format);assert.equal(seen.at(-1).c.base_url,'https://new.example.test/v1');
+   assert.equal(task.sent_prompt,seen.at(-1).t.prompt);assert.equal(task.prompt,'test');if(format==='gif')assert.notEqual(task.sent_prompt,task.prompt);
    const r=await fetch(base+'/media/'+task.result_ids[0]+'?download',{headers:auth});assert.equal(r.headers.get('content-type'),format==='gif'?'image/gif':'image/svg+xml');assert.match(r.headers.get('content-disposition'),new RegExp('\\.'+format));if(format==='svg')assert.match(r.headers.get('content-security-policy'),/sandbox/);else assert.deepEqual(Buffer.from(await r.arrayBuffer()),gif);
   }
   const suite=await post('/api/tasks/suite',{...body,referenceIds:[],prompts:[{name:'a',prompt:'test1'},{name:'b',prompt:'test2'}],requestKey:randomUUID()});assert.equal(suite.status,201);

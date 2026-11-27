@@ -205,6 +205,23 @@ uiTest('restoring rechecks the saved version and reference availability before r
  }finally{p.dom.window.close();}
 });
 
+uiTest('task receipts render literal prompts and recovering a preview makes only a media read',async()=>{
+ const p=await page({preview:false,admin:true});
+ try{
+   const doc=p.w.document,calls=[];
+   const task={id:'one',owner_id:'test-admin',owner_name:'Admin',status:'completed',prompt:'<img>商品',sent_prompt:'商品；仅泰语',model:'m',size:'auto',result_ids:['asset-id'],reference_ids:[]};
+   p.w.fetch=async(url,opts={})=>{calls.push([String(url),opts.method||'GET']);return {ok:true,json:async()=>String(url).includes('?')?{tasks:[task],pagination:{page:1,pages:1,total:1}}:{task}};};
+   await p.w.pfShowTasks();await p.w.pfTaskReceipt(doc.querySelector('[data-task-receipt]'));
+   assert.deepEqual([...doc.querySelectorAll('.pf-task-receipt textarea')].map(x=>x.value),[task.prompt,task.sent_prompt]);
+   p.run("generationQueue.push({id:99,status:'failed',count:1,errorKind:'result_fetch',sourceUrl:'/media/asset-id'})");
+   p.w.renderQueue=()=>{};p.w.showImageInResultArea=()=>{};
+   p.w.fetchImageAsDataUrl=async url=>{calls.push([url,'GET']);return 'data:image/png;base64,eA==';};
+   await p.w.retryQueueTask(99);
+   assert.equal(p.run("generationQueue.at(-1).status"),'completed');assert.match(calls.at(-1)[0],/\/media\/asset-id$/);assert.ok(calls.every(([,method])=>method==='GET'));
+   assert.deepEqual(p.errors,[]);
+ }finally{p.dom.window.close();}
+});
+
 uiTest('task history filters, paginates and ignores stale or closed-modal responses',async()=>{
  const p=await page({preview:false,admin:true});
  try{

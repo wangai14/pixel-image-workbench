@@ -157,7 +157,25 @@ cancelQueue=function(){
   pfCancelQueueOriginal();
   waiting.forEach(task=>{task.cancellationWarning='已请求服务器取消；上游可能仍在处理，请核对团队任务。';pfApi('/api/tasks/'+task.payload.pfServerTaskId+'/cancel',{method:'POST'}).catch(()=>showToast('取消请求未确认，请查看团队任务。','warning'));});
 };
-retryQueueTask=function(id){const task=generationQueue.find(item=>item.id===id);if(task?.pfSuiteRemote){showToast('请先在团队任务核对结果；重新生成需要重新规划并采用新方案。','warning');return;}return pfRetryQueueOriginal(id);};
+retryQueueTask=async function(id){const task=generationQueue.find(item=>item.id===id);
+  if(task?.errorKind==='team_uncertain'){await pfShowTasks();return;}
+  if(task?.errorKind==='result_fetch'){
+    if(task.pfReading)return;
+    task.pfReading=true;
+    try{
+      const url=new URL(task.sourceUrl,location.origin);
+      if(url.origin!==location.origin||!/^\/media\/[\w-]+$/.test(url.pathname)||url.search||url.hash){await pfShowTasks();return;}
+      const data=await pfReadTaskResult(url.pathname.slice(7));
+      if(!generationQueue.includes(task))return;
+      if(Number(task.count||1)===1){
+        Object.assign(task,{status:'completed',previewUrl:data,imageUrls:[data],errorKind:'',errorMessage:'',progress:100,finished:1});
+        if(task.taskType==='local_edit')Object.assign(task,{resultImage:data,resultPreviewUrl:data,queueThumbUrl:data});
+      }
+      showImageInResultArea(data,{title:'已取回原图',sourceType:'team',prompt:task.prompt,model:task.model});renderQueue();
+      showToast('已读取原图，没有重新生成。','success');
+    }catch(e){showToast(e.message,'warning');}finally{task.pfReading=false;}return;
+  }
+  if(task?.pfSuiteRemote){showToast('请先在团队任务核对结果；重新生成需要重新规划并采用新方案。','warning');return;}return pfRetryQueueOriginal(id);};
 removeQueueTask=function(id){const task=generationQueue.find(item=>item.id===id);if(task?.pfSuiteRemote&&task.status==='waiting'){showToast('整套任务已在服务器排队，请先取消任务或在团队任务查看。','info');return;}return pfRemoveQueueOriginal(id);};
 document.addEventListener('input',e=>{
   const key=e.target.dataset.goalOption;

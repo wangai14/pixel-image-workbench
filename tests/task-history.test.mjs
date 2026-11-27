@@ -30,6 +30,10 @@ test('authenticated history paginates beyond 200 with safe filters and Beijing d
   assert.equal((await get('?page=999')).data.pagination.page,8);
   for(const q of ['?page=-1','?page=1&pageSize=10000','?page=1&from=2026-02-30','?page=1&status=bad', '?page=1&from=2026-11-05&to=2026-11-04'])assert.equal((await get(q)).status,400,q);
   assert.equal((await fetch(base+'/api/tasks?page=1')).status,401);
+  const visibility=async(hidden,ids)=>{const r=await fetch(base+'/api/tasks/history-visibility',{method:'POST',headers:{Origin:base,Cookie:cookie,'X-CSRF-Token':setup.csrf,'Content-Type':'application/json'},body:JSON.stringify({hidden,ids})});return r.json();};
+  assert.equal((await visibility(true,['task-1','task-2'])).changed,2);assert.equal((await get('?page=1')).data.pagination.total,229);
+  assert.equal((await get('?page=1&visibility=hidden')).data.pagination.total,2);assert.equal((await get('/task-1')).data.task.sent_prompt,null);
+  assert.equal((await visibility(false,['task-1','task-2'])).changed,2);
   const history=nodeHistory(app.store.db,{base_url:'https://node.example.test/v1',image_nodes:'[]'},'model-b',false,Date.parse('2026-11-04T01:00:00Z'));
   assert.equal(history.history.primary.length,20);assert.ok(history.history.primary.every(t=>t.status==='failed'));
   assert.equal(nodeHistory(app.store.db,{base_url:'https://different.example.test/v1',image_nodes:'[]'},'model-b',false).history.primary.length,0);

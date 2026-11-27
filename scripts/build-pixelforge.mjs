@@ -95,8 +95,13 @@ replaceFunction('setGenerateButtonIdle', `function setGenerateButtonIdle(btn) {
 replaceFunction('localEditFetchOnce', `async function localEditFetchOnce(task,model,generation) {
   var body=task.reqBody||{};
   var result=await pfGenerateImage({...pfPayloadOutputOptions(body),model:model||body.model||task.model, prompt:body.prompt||task.prompt, images_base64:body.image||[], size:body.size||task.size, finalSize:body.size||task.size, resolution:task.resolutionPreset||task.quality},generation);
-  return result.ok ? {ok:true,resultUrl:result.imageData,sourceUrl:result.sourceUrl} : {ok:false,cancelled:result.cancelled,error:result.data.error};
+  return result.ok ? {ok:true,resultUrl:result.imageData,sourceUrl:result.sourceUrl} : {ok:false,cancelled:result.cancelled,error:result.data.error,errorKind:result.data.errorKind,sourceUrl:result.data.sourceUrl};
 }`);
+// If one tile already has an output or an ambiguous acknowledgement, never offer a paid group retry.
+core=core.replace('var firstFailureData = fails[0] && fails[0].data ? fails[0].data : {};','var firstFailureData = (fails.find(function(f){return ["result_fetch","team_uncertain"].includes(f?.data?.errorKind);})||fails[0])?.data||{};');
+// Keep result retrieval and uncertain submissions separate from paid generation retries.
+core=core.replace('setTaskGenerationError(task, pollResult.error, "局部修改失败");','setTaskGenerationError(task, pollResult.error, "局部修改失败"); if(pollResult.errorKind){task.errorKind=pollResult.errorKind;task.sourceUrl=pollResult.sourceUrl||"";}');
+core=core.replace('(task.errorKind === "result_fetch" && task.sourceUrl\n                ?', '(["result_fetch","team_uncertain"].includes(task.errorKind)\n                ?').replace('onclick="openQueueTaskSource(\' + task.id + \', event)" title="打开上游返回的原图地址">↗','onclick="retryQueueTask(\' + task.id + \')" title="不重新提交生图">\' + (task.errorKind==="result_fetch"?"仅重取原图":"查看任务状态") + \'').replace('(canRetry\n                ?', '(canRetry && !["result_fetch","team_uncertain"].includes(task.errorKind)\n                ?');
 replaceFunction('optimizeMainPromptWithFallback', `async function optimizeMainPromptWithFallback() { return pfOptimizePrompt(); }`);
 core=core.replace('reqBody: req.body,','reqBody: Object.assign({},req.body,pfOutputOptions()),');
 replaceFunction('downloadImage', `function downloadImage(dataUrl,filename) {

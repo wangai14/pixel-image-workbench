@@ -17,11 +17,24 @@ function pfOutputOptions(){
   return result;
 }
 function pfPayloadOutputOptions(payload){return Object.fromEntries(['output_format','frame_count','frame_duration_ms'].filter(key=>payload[key]!==undefined).map(key=>[key,payload[key]]));}
+function pfUpdateFormatHint(){
+  const select=document.getElementById('pfOutputFormat'),hint=document.getElementById('pfFormatHint');if(!select||!hint)return;
+  const model=selectedModel?.baseValue==='team-image'?pfTeamState.model:selectedModel?.baseValue;
+  const nodes=pfPoolNodes().filter(n=>n.enabled&&n.hasKey&&n.imageModels?.includes(model)&&n.formatEnabled&&n.protocol!=='gemini'&&!(n.protocol!=='openai-images'&&/^gemini-.*image/i.test(model)));
+  const formats=Array.from(select.options).slice(1);
+  for(const opt of formats){
+    const matches=nodes.filter(n=>!Object.keys(n.modelFormats||{}).length||n.modelFormats[model]?.includes?.(opt.value));
+    opt.disabled=!matches.length;
+  }
+  if(select.selectedOptions[0]?.disabled)select.value='auto';
+  document.getElementById('pfGifSettings').hidden=select.value!=='gif';
+  hint.textContent=!nodes.length?'当前模型没有已启用的格式扩展节点，使用自动格式。':nodes.some(n=>!Object.keys(n.modelFormats||{}).length)?'部分节点仅声明支持格式扩展，具体模型的格式尚未逐项确认。':'仅列出管理员为当前模型声明的格式；自动沿用节点默认。';
+}
 function pfInitOutputSettings(){
   if(document.getElementById('pfOutputFormat'))return;
   const panel=document.createElement('div');panel.className='pf-output-settings';
   panel.innerHTML='<label for="pfOutputFormat">输出格式</label><select id="pfOutputFormat" aria-label="输出格式"><option value="auto">自动</option><option value="png">PNG</option><option value="jpeg">JPG</option><option value="webp">WebP</option><option value="gif">GIF</option><option value="svg">SVG（仅文生图）</option></select><div id="pfGifSettings" hidden><strong>GIF 参数</strong><div class="pf-gif-fields"><label>帧数<input id="pf_frame_count" type="number" min="1" max="1000" step="1" placeholder="可选"></label><label>帧间隔（毫秒）<input id="pf_frame_duration_ms" type="number" min="1" max="60000" step="1" placeholder="可选"></label></div></div><p class="pf-team-help">自动沿用节点默认；指定格式只使用已启用格式扩展的节点。GIF 留空沿用上游设置；SVG 仅文生图。</p>';
-  document.getElementById('pfNodePool')?.after(panel);
+  panel.insertAdjacentHTML('beforeend','<p id="pfFormatHint" class="pf-team-help" role="status"></p>');document.getElementById('pfNodePool')?.after(panel);pfUpdateFormatHint();
   document.getElementById('pfOutputFormat').addEventListener('change',()=>{document.getElementById('pfGifSettings').hidden=document.getElementById('pfOutputFormat').value!=='gif';});
 }
 function pfDefaultModelScope() {
@@ -36,6 +49,7 @@ function pfSavedDefaultModel() {
   }catch{return '';}
 }
 function pfRenderModelDefault() {
+  pfUpdateFormatHint();
   const controls=document.getElementById('pfModelDefaultControls');if(!controls)return;
   controls.hidden=!pfTeamState.user||pfTeamState.preview||!pfTeamState.configured;
   if(controls.hidden)return;
@@ -412,13 +426,14 @@ function pfEditPoolNode(id){
     <label>API 密钥<input name="apiKey" type="password" autocomplete="off" maxlength="4096" placeholder="${node?.hasKey?'已保存密钥，留空保留':'填写这个节点的密钥'}" ${node?'':'required'}></label>
     <label>支持的生图模型（每行一个）<textarea name="imageModels" rows="4" required>${pfEsc((node?.imageModels||pfTeamState.imageModels||[pfTeamState.model]).filter(Boolean).join('\n'))}</textarea></label>
     <label class="pf-team-check"><input name="formatEnabled" type="checkbox" ${node?.formatEnabled?'checked':''}>支持输出格式与 GIF 扩展（仅新版 ChatGPT2API）</label>
+    <label>按模型限定输出格式（可选，每行一条）<textarea name="modelFormatRules" rows="2" placeholder="模型名=png,webp,gif">${pfEsc(Object.entries(node?.modelFormats||{}).map(([model,formats])=>model+'='+formats.join(',')).join('\n'))}</textarea></label><small>留空沿用节点声明。设置后，未列出的模型在此节点仅使用自动格式。</small>
     <label class="pf-team-check"><input name="enabled" type="checkbox" ${node?.enabled===false?'':'checked'}>启用并参与随机生成</label>
     <label class="pf-team-check"><input name="editEnabled" type="checkbox" ${node?.editEnabled===false?'':'checked'}>支持参考图编辑</label>
     <p class="pf-team-error" role="alert"></p><button type="submit" class="btn-save">保存节点</button></form>`);
 }
 async function pfSaveNodeForm(form){
   if(pfPoolSaving)return;
-  const fields=form.elements,body={...(form.dataset.nodeId?{id:form.dataset.nodeId}:{}),name:fields.name.value,baseUrl:fields.baseUrl.value,apiKey:fields.apiKey.value,protocol:fields.protocol.value,imageModels:fields.imageModels.value.split(/\r?\n/).map(m=>m.trim()).filter(Boolean),enabled:fields.enabled.checked,editEnabled:fields.editEnabled.checked,formatEnabled:fields.formatEnabled.checked};
+  const fields=form.elements,body={...(form.dataset.nodeId?{id:form.dataset.nodeId}:{}),name:fields.name.value,baseUrl:fields.baseUrl.value,apiKey:fields.apiKey.value,protocol:fields.protocol.value,imageModels:fields.imageModels.value.split(/\r?\n/).map(m=>m.trim()).filter(Boolean),enabled:fields.enabled.checked,editEnabled:fields.editEnabled.checked,formatEnabled:fields.formatEnabled.checked,modelFormatRules:fields.modelFormatRules.value};
   const button=form.querySelector('button');pfPoolSaving=true;button.disabled=true;
   try{const data=await pfApi('/api/settings/nodes',{method:'POST',body});fields.apiKey.value='';pfSyncState(data);pfCloseTeam();showToast('节点已保存','success');}
   catch(e){form.querySelector('.pf-team-error').textContent=e.message;}finally{pfPoolSaving=false;button.disabled=false;pfRenderNodePool();}
@@ -555,7 +570,7 @@ async function pfReferenceId(source) {
 }
 async function pfGenerateImage(payload,generation={controllers:new Set()}) {
   const requestModel=payload.model&&payload.model!=='team-image'?payload.model:pfTeamState.model;
-  const controller=new AbortController();generation.controllers.add(controller);let taskId=payload.pfServerTaskId||'',submittedAttempt=false,resultId='';
+  const controller=new AbortController();generation.controllers.add(controller);let taskId=payload.pfServerTaskId||'',submittedAttempt=false,resultId='',terminal=false;
   const abort=()=>{if(taskId)pfApi('/api/tasks/'+taskId+'/cancel',{method:'POST'}).catch(()=>{});};
   controller.signal.addEventListener('abort',abort,{once:true});
   try {
@@ -579,7 +594,7 @@ async function pfGenerateImage(payload,generation={controllers:new Set()}) {
     while(true){
       controller.signal.throwIfAborted();task=(await pfApi('/api/tasks/'+taskId,{signal:controller.signal})).task;
       if(task.status==='completed')break;
-      if(['failed','cancelled','uncertain'].includes(task.status))throw new Error((task.status==='uncertain'?'结果待确认：':'')+(task.error||'任务未完成'));
+      if(['failed','cancelled','uncertain'].includes(task.status)){terminal=task.status!=='uncertain';throw new Error((task.status==='uncertain'?'结果待确认：':'')+(task.error||'任务未完成'));}
       await new Promise(resolve=>{const timer=setTimeout(finish,1500);function finish(){clearTimeout(timer);controller.signal.removeEventListener('abort',finish);resolve();}controller.signal.addEventListener('abort',finish,{once:true});});
     }
     resultId=task.result_ids[0];const sourceUrl=location.origin+'/media/'+resultId;
@@ -590,7 +605,7 @@ async function pfGenerateImage(payload,generation={controllers:new Set()}) {
     const formatWarning=payload.output_format&&payload.output_format!=='auto'&&actualFormat!==payload.output_format?'上游实际返回 '+(actualFormat||'未知格式')+'，与请求的 '+payload.output_format+' 不同；保留原文件，不转换或重复生成。':'';
     const requested=size.split('x').map(Number),below=requested.length===2&&(dims.width<requested[0]||dims.height<requested[1]);
     return {ok:true,imageData,prompt:payload.prompt,model:task.model,size:payload.aspect_ratio||payload.ratio||size,resolution:payload.resolution,aspect_ratio:payload.aspect_ratio||payload.ratio||'',ratio:payload.ratio||payload.aspect_ratio||'',finalSize:size,width:requested[0]||'',height:requested[1]||'',actualWidth:dims.width,actualHeight:dims.height,sourceUrl,outputBelowRequestedPixels:below,resultWarning:[formatWarning,below?'实际尺寸小于请求尺寸。':'',task.result_storage==='transient'?'节点仅返回图片内容：面板未落盘，内存预览最多保留 30 分钟，重启或容量满时提前失效，请及时手动下载或到生图服务查看。':''].filter(Boolean).join(' ')};
-  }catch(e){let message=e.message;if(resultId)message='图片生成已完成，但原图预览读取失败；面板未新增图片副本，请从团队任务或生图服务核对，不要重复生成。';else if(submittedAttempt&&!taskId)message='任务提交结果待确认，请先查看团队任务，避免重复生成。 '+message;return {ok:false,cancelled:e.name==='AbortError',data:{error:e.name==='AbortError'?'已停止等待，上游可能仍在处理；请先核对团队任务。':message,stage:'team_service',generated:!!resultId,errorKind:resultId?'result_fetch':'',sourceUrl:resultId?location.origin+'/media/'+resultId:''}};}
+  }catch(e){const uncertain=!terminal&&(!!taskId||(submittedAttempt&&!(e.status>=400&&e.status<500)));let message=e.message;if(resultId)message='图片生成已完成，但原图预览读取失败；面板未新增图片副本，请从团队任务或生图服务核对，不要重复生成。';else if(uncertain&&!taskId)message='任务提交结果待确认，请先查看团队任务，避免重复生成。 '+message;return {ok:false,cancelled:e.name==='AbortError',data:{error:e.name==='AbortError'?'已停止等待，上游可能仍在处理；请先核对团队任务。':message,stage:'team_service',generated:!!resultId,errorKind:resultId?'result_fetch':uncertain?'team_uncertain':'',sourceUrl:resultId?location.origin+'/media/'+resultId:''}};}
   finally{generation.controllers.delete(controller);controller.signal.removeEventListener('abort',abort);}
 }
 function pfPromptContext(){
@@ -799,11 +814,37 @@ function pfRenderAssets(query) {
   grid.innerHTML=pfSharedAssets.filter(a=>a.name.toLowerCase().includes(query.toLowerCase())).map(a=>`<article class="pf-team-card">${a.previewAvailable===false?'<p>临时预览已失效，请到生图服务查看</p>':`<img loading="lazy" src="/media/${a.id}" alt="${pfEsc(a.name)}">`}<strong>${pfEsc(a.name)}</strong><small>${a.width?a.width+' × '+a.height:'上游原图'} · ${pfEsc(a.owner_name)}</small><small>${pfStorageLabel(a.storage,a.previewAvailable)}</small><div class="pf-team-card-actions"><button data-asset-ref="${a.id}" ${a.previewAvailable===false?'disabled':''}>用作参考</button><button data-asset-edit="${a.id}" ${a.previewAvailable===false?'disabled':''}>局部修改</button><a href="/media/${a.id}?download">下载</a></div></article>`).join('')||'<p class="pf-team-help">还没有匹配的素材。</p>';
 }
 function pfStorageLabel(storage,available){return storage==='upstream'?'原图在生图服务 · 面板仅存地址':storage==='transient'?(available===false?'临时预览已失效 · 未保存图片副本':'仅内存预览 · 最多 30 分钟，重启或容量满时失效'):'原有本地图片 / 上传素材';}
-let pfHistoryRequest=0,pfHistoryFilters={};
+let pfHistoryRequest=0,pfHistoryFilters={},pfHistoryPage=1;
+async function pfTaskReceipt(button){
+  const box=button.closest('article').querySelector('.pf-task-receipt');
+  if(box.childElementCount){box.hidden=!box.hidden;button.setAttribute('aria-expanded',String(!box.hidden));return;}
+  button.disabled=true;
+  try{
+    const {task:t}=await pfApi('/api/tasks/'+encodeURIComponent(button.dataset.taskReceipt));
+    if(!button.isConnected||document.getElementById('pfTeamModal').style.display==='none')return;
+    const opt=JSON.parse(t.output_options||'{}');
+    const info=document.createElement('small');
+    info.textContent=[t.node_name||'未记录节点',t.model,'请求 '+t.size,'参考图 '+t.reference_ids.length+' 张','格式 '+(opt.output_format||'自动'),opt.frame_count&&opt.frame_count+' 帧',opt.frame_duration_ms&&opt.frame_duration_ms+' ms/帧',t.result_width>0&&t.result_height>0&&'实际 '+t.result_width+'×'+t.result_height].filter(Boolean).join(' · ');box.append(info);
+    for(const [label,value] of [['提交的提示词',t.prompt],['交给生图接口的最终提示词',t.sent_prompt]]){
+      const heading=document.createElement('strong');heading.textContent=label;box.append(heading);
+      if(value==null){const note=document.createElement('p');note.textContent='没有发送快照（旧任务或尚未进入发送阶段）。';box.append(note);continue;}
+      const area=document.createElement('textarea');area.readOnly=true;area.value=value;area.rows=4;area.setAttribute('aria-label',label);box.append(area);
+      const copy=document.createElement('button');copy.type='button';copy.textContent='复制'+label;
+      copy.addEventListener('click',async()=>{try{await navigator.clipboard.writeText(value);showToast('已复制','success');}catch{area.focus();area.select();showToast('已选中文本，可手动复制。','info');}});box.append(copy);
+    }
+    box.hidden=false;button.setAttribute('aria-expanded','true');
+  }finally{button.disabled=false;}
+}
+async function pfReadTaskResult(id){
+  if(!/^[\w-]+$/.test(id))throw new Error('结果编号无效');
+  let data;try{data=await fetchImageAsDataUrl(location.origin+'/media/'+id);}
+  catch(e){throw new Error(/HTTP 410\b/.test(e.message)?'预览已过期，请到生图服务查看原图。':'原图暂未读到，稍后可再点「重新加载原图」；未重新提交生图。');}
+  pfReferenceCache.set(data,Promise.resolve(id));return data;
+}
 async function pfShowTasks(page=1) {
   if(!pfRequireLogin())return;
   if(!document.getElementById('pfHistoryForm')||document.getElementById('pfTeamModal').style.display==='none'){
-    pfModal('团队任务',`<p class="pf-team-help">任务记录持续保留，生成原图由生图服务维护。日期按北京时间的提交日期筛选。</p><form id="pfHistoryForm" class="pf-history-filters"><label>状态<select name="status"><option value="">全部状态</option>${Object.entries({waiting:'等待中',running:'执行中',completed:'已完成',failed:'失败',uncertain:'结果待确认',cancelled:'已取消'}).map(([key,label])=>'<option value="'+key+'">'+label+'</option>').join('')}</select></label><label>成员<select name="owner"><option value="">全部成员</option></select></label><label>模型<select name="model"><option value="">全部模型</option></select></label><label>开始日期<input name="from" type="date"></label><label>结束日期<input name="to" type="date"></label><div><button type="submit" class="btn-save">筛选 / 刷新</button><button type="button" class="btn-cancel" data-history-reset>重置</button></div></form><p id="pfHistoryMessage" role="status" aria-live="polite"></p><div class="pf-history-pages"><span id="pfHistoryCount"></span><div id="pfHistoryPages"></div></div><div id="pfHistoryList" class="pf-team-tasks"></div>`);
+    pfModal('团队任务',`<p class="pf-team-help">任务记录持续保留，生成原图由生图服务维护。日期按北京时间的提交日期筛选。</p><form id="pfHistoryForm" class="pf-history-filters"><label>状态<select name="status"><option value="">全部状态</option>${Object.entries({waiting:'等待中',running:'执行中',completed:'已完成',failed:'失败',uncertain:'结果待确认',cancelled:'已取消'}).map(([key,label])=>'<option value="'+key+'">'+label+'</option>').join('')}</select></label><label>成员<select name="owner"><option value="">全部成员</option></select></label><label>模型<select name="model"><option value="">全部模型</option></select></label><label>显示范围<select name="visibility"><option value="">可见任务</option><option value="hidden">我隐藏的任务</option></select></label><label>开始日期<input name="from" type="date"></label><label>结束日期<input name="to" type="date"></label><div><button type="submit" class="btn-save">筛选 / 刷新</button><button type="button" class="btn-cancel" data-history-reset>重置</button></div></form><p id="pfHistoryMessage" role="status" aria-live="polite"></p><div class="pf-history-pages"><span id="pfHistoryCount"></span><div id="pfHistoryPages"></div></div><div class="pf-team-card-actions"><button type="button" data-history-select>选择本页我的可整理任务</button><button type="button" data-history-visibility>隐藏选中项</button></div><div id="pfHistoryList" class="pf-team-tasks"></div>`);
   }
   const form=document.getElementById('pfHistoryForm'),request=++pfHistoryRequest;
   const message=document.getElementById('pfHistoryMessage');message.className='';message.textContent='正在读取任务…';
@@ -817,8 +858,9 @@ async function pfShowTasks(page=1) {
       for(const [value,label]of items)select.add(new Option(label,value));
       if(pfHistoryFilters[name]&&!items.some(item=>item[0]===pfHistoryFilters[name]))select.add(new Option(pfHistoryFilters[name],pfHistoryFilters[name]));
     }
-    for(const name of ['status','owner','model','from','to'])form.elements[name].value=pfHistoryFilters[name]||'';
-    const pagination=data.pagination;
+    for(const name of ['status','owner','model','from','to','visibility'])form.elements[name].value=pfHistoryFilters[name]||'';
+    const pagination=data.pagination;pfHistoryPage=pagination.page;
+    document.querySelector("[data-history-visibility]").textContent=pfHistoryFilters.visibility==='hidden'?'恢复选中项':'隐藏选中项';
     document.getElementById('pfHistoryCount').textContent='共 '+pagination.total+' 条 · 第 '+pagination.page+' / '+pagination.pages+' 页';
     document.getElementById('pfHistoryPages').innerHTML='<button type="button" data-history-page="'+(pagination.page-1)+'" '+(pagination.page<=1?'disabled':'')+'>上一页</button><button type="button" data-history-page="'+(pagination.page+1)+'" '+(pagination.page>=pagination.pages?'disabled':'')+'>下一页</button>';
     pfRenderTaskHistory(data.tasks);message.textContent=data.tasks.length?'':'没有符合条件的任务。';
@@ -826,10 +868,11 @@ async function pfShowTasks(page=1) {
 }
 function pfRenderTaskHistory(tasks){
   const labels={waiting:'等待中',running:'执行中',completed:'已完成',failed:'失败',uncertain:'结果待确认',cancelled:'已取消'};
-  document.getElementById('pfHistoryList').innerHTML=tasks.map(t=>`<article class="pf-team-task"><strong>${labels[t.status]||pfEsc(t.status)} · ${pfEsc(t.owner_name)}</strong><p>${pfEsc(t.prompt.slice(0,220))}</p><small>${pfEsc(t.model)} · ${pfEsc(t.size)}</small>${t.node_name?'<p class="pf-node-notice">生图节点：'+pfEsc(t.node_name)+' · '+pfEsc(t.node_base_url)+'</p>':''}${t.error?'<p class="pf-team-error">'+pfEsc(t.error)+'</p>':''}<div class="pf-team-card-actions">${t.result_ids.map(id=>'<a href="/media/'+id+'?download">下载结果</a><button data-task-result="'+id+'">查看结果</button>').join('')}${['waiting','running'].includes(t.status)&&(t.owner_id===pfTeamState.user.id||pfTeamState.user.role==='admin')?'<button data-task-cancel="'+t.id+'">停止等待</button>':''}</div></article>`).join('')||'<p>暂无任务</p>';
+  document.getElementById('pfHistoryList').innerHTML=tasks.map(t=>`<article class="pf-team-task"><strong>${labels[t.status]||pfEsc(t.status)} · ${pfEsc(t.owner_name)}</strong><p>${pfEsc(t.prompt.slice(0,220))}</p><small>${pfEsc(t.model)} · ${pfEsc(t.size)}</small>${t.node_name?'<p class="pf-node-notice">生图节点：'+pfEsc(t.node_name)+' · '+pfEsc(t.node_base_url)+'</p>':''}${t.error?'<p class="pf-team-error">'+pfEsc(t.error)+'</p>':''}<div class="pf-team-card-actions">${t.owner_id===pfTeamState.user.id&&['completed','failed','cancelled'].includes(t.status)?'<label><input type="checkbox" data-history-item="'+pfEsc(t.id)+'"> 选择</label>':''}<button type="button" aria-expanded="false" data-task-receipt="${pfEsc(t.id)}">任务详情 · 提示词对照</button>${t.status==='uncertain'?'<span>先核对上游记录，避免重复计费。</span>':''}${t.result_ids.map(id=>'<a href="/media/'+id+'?download">下载结果</a><button data-task-result="'+id+'">重新加载原图</button>').join('')}${['waiting','running'].includes(t.status)&&(t.owner_id===pfTeamState.user.id||pfTeamState.user.role==='admin')?'<button data-task-cancel="'+t.id+'">停止等待</button>':''}</div><div class="pf-task-receipt" hidden></div></article>`).join('')||'<p>暂无任务</p>';
   const cards=document.querySelectorAll('#pfTeamBody .pf-team-task');
   tasks.forEach((task,index)=>{
     if(task.created_at){const date=document.createElement('p');date.className='pf-node-notice';date.textContent='提交时间：'+new Date(task.created_at).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false});cards[index]?.querySelector('strong')?.after(date);}
+    if(task.error_kind){const tip=document.createElement('small');tip.textContent=({service:'节点服务异常：先检查节点连接、额度与权限。',request:'请求或配置被拒绝：先核对模型、提示词和参数。',result:'结果链接异常：先去生图服务查看已有作品。',unknown:'原因尚未确认：先核对上游任务记录。'})[task.error_kind]||'';cards[index]?.querySelector('.pf-team-error')?.after(tip);}
     const values=[task.target_platform&&task.target_platform!=='auto'?'目标平台：'+pfTargetPlatformLabel(task.target_platform):'',task.output_language?'语言要求：'+pfOutputLanguageLabel(task.output_language):'',task.result_storage?pfStorageLabel(task.result_storage,task.preview_available):''].filter(Boolean);
     if(values.length){const info=document.createElement('p');info.className='pf-node-notice';info.textContent=values.join(' · ');cards[index]?.querySelector('small')?.after(info);}
   });
@@ -1056,6 +1099,15 @@ document.addEventListener('click',async event=>{
     if(el.dataset.planPage){await pfShowSavedPlans(Number(el.dataset.planPage));return;}
     if(action==='plan-restore'){const marker=document.getElementById('pfSavedDetail');try{await pfRestoreSavedPlan();}catch(error){const status=document.getElementById('pfSavedDetailStatus');if(status&&document.getElementById('pfSavedDetail')===marker)status.textContent=error.message;}return;}
     if(action==='plan-delete'){await pfDeleteSavedPlan();return;}
+    if(el.dataset.taskReceipt){await pfTaskReceipt(el);return;}
+    if(el.hasAttribute('data-history-select')){const items=[...document.querySelectorAll('#pfHistoryList [data-history-item]')];const on=items.some(i=>!i.checked);items.forEach(i=>i.checked=on);return;}
+    if(el.hasAttribute('data-history-visibility')){
+      const ids=[...document.querySelectorAll('#pfHistoryList [data-history-item]:checked')].map(i=>i.dataset.historyItem);
+      if(!ids.length){showToast('请先选择自己的已结束任务。','info');return;}
+      const hidden=pfHistoryFilters.visibility!=='hidden';
+      if(hidden&&!confirm('仅从你的任务列表隐藏选中的 '+ids.length+' 条记录。团队其他成员和原图不受影响。'))return;
+      el.disabled=true;try{await pfApi('/api/tasks/history-visibility',{method:'POST',body:{ids,hidden}});await pfShowTasks(pfHistoryPage);}finally{el.disabled=false;}return;
+    }
     if(el.dataset.historyPage){await pfShowTasks(Number(el.dataset.historyPage));return;}
     if(el.hasAttribute('data-history-reset')){pfHistoryFilters={};await pfShowTasks(1);return;}
     if(action==='close')pfCloseTeam();if(action==='assets')await pfShowAssets();if(action==='tasks')await pfShowTasks();if(action==='account')pfShowAccount();if(action==='members')await pfShowMembers();
@@ -1070,7 +1122,7 @@ document.addEventListener('click',async event=>{
     if(action==='prompt-plan-view')pfShowPromptPlan();if(action==='prompt-plan-compile')await pfCompilePromptPlan();
     if(action==='logout'){await pfApi('/api/auth/logout',{method:'POST'});location.reload();}
     if(el.dataset.assetRef||el.dataset.assetEdit){const id=el.dataset.assetRef||el.dataset.assetEdit,a=pfSharedAssets.find(x=>x.id===id),data=await fetchImageAsDataUrl('/media/'+id);pfReferenceCache.set(data,Promise.resolve(id));const blob=await(await fetch(data)).blob(),file=new File([blob],a.name,{type:blob.type});pfCloseTeam();if(el.dataset.assetEdit){openInpaintEditor(data,createSourceId(data));}else if(currentMode==='batch_image'){await handleBatchFiles([file]);}else{updateTabs('i2i');await handleFiles([file]);}}
-    if(el.dataset.taskResult){const id=el.dataset.taskResult,url=location.origin+'/media/'+id,data=await fetchImageAsDataUrl(url);pfReferenceCache.set(data,Promise.resolve(id));pfCloseTeam();showImageInResultArea(data,{title:'团队任务结果',sourceType:'team'});}
+    if(el.dataset.taskResult){el.disabled=true;let data;try{data=await pfReadTaskResult(el.dataset.taskResult);}finally{el.disabled=false;}if(!el.isConnected||document.getElementById('pfTeamModal').style.display==='none')return;pfCloseTeam();showImageInResultArea(data,{title:'团队任务结果',sourceType:'team'});}
     if(el.dataset.taskCancel){if(!confirm('停止等待后，上游可能继续处理或计费。确认停止等待？'))return;await pfApi('/api/tasks/'+el.dataset.taskCancel+'/cancel',{method:'POST'});await pfShowTasks();}
     if(el.dataset.memberId){await pfApi('/api/members/'+el.dataset.memberId,{method:'PATCH',body:{disabled:el.dataset.disabled==='1'}});await pfShowMembers();}
     if(el.dataset.memberDelete)await pfDeleteMember(el);
