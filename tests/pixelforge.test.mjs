@@ -1432,6 +1432,55 @@ uiTest('workspace knowledge, threads, drafts and prompt destinations are isolate
  }finally{p.dom.window.close();}
 });
 
+uiTest('Muse2API capabilities follow the model; failed job lookup does not submit another video',async()=>{
+  const p=await page({preview:false,admin:true});
+  try{
+    const doc=p.w.document,el=id=>doc.getElementById(id),calls=[];
+    const node={name:'Muse',id:'one',enabled:true,protocol:'json',models:['generic','muse-video-2.0'],museModels:['muse-video-2.0']};
+    const submitted=[];
+    const job={id:'abc',upstream:'task_1',status:'failed',prompt:'test',model:node.models[1],created:new Date().toISOString()};
+    p.w.fetch=async(url,options={})=>{
+      if(options.method==='POST')calls.push(url);
+      if(url==='/api/video/jobs'&&options.method==='POST'){
+        submitted.push(JSON.parse(options.body));
+        return {ok:true,json:async()=>({job:{...job,status:'running'}})};
+      }
+      const data=url.endsWith('/nodes')?{nodes:[node],protocols:{json:'JSON'}}:
+        url.endsWith('/refresh')?{job:{...job,error:'上游暂无可用视频账号'}}:{jobs:[job]};
+      return {ok:true,json:async()=>data};
+    };
+    doc.querySelector('[data-tab="video"]').click();await tick();
+    el('pvMode').value='frames';
+    el('pvModel').value='muse-video-2.0';el('pvModel').dispatchEvent(new p.w.Event('change'));
+    assert.match(el('pvProtocol').textContent,/Muse2API/);
+    assert.equal(el('pvDuration').max,'30');
+    assert.equal(el('pvMode').value,'first');
+    el('pvJobs').querySelector('[data-query]').click();await tick();
+    assert.deepEqual(calls,['/api/video/jobs/abc/refresh']);
+    assert.match(el('pvJobs').textContent,/暂无可用视频账号/);
+    assert.equal(el('pvMuseOptions').hidden,false);
+    p.w.confirm=()=>true;
+    el('pvMode').value='text';el('pvPrompt').value='雨滴落在水面';
+    assert.equal(el('pvDirectWarning').hidden,false);
+    assert.equal(el('pvSubmit').disabled,true);
+    el('pvSubmit').click();await tick();
+    assert.equal(submitted.length,0);
+    node.supportsMuseDirect=true;
+    el('pvModel').dispatchEvent(new p.w.Event('change'));
+    assert.equal(el('pvDirectWarning').hidden,true);
+    assert.equal(el('pvSubmit').disabled,false);
+    el('pvSubmit').click();await tick();
+    assert.equal(submitted[0].museDirect,true);
+    el('pvMuseDirect').click();el('pvSubmit').click();await tick();
+    assert.equal(submitted[1].museDirect,undefined);
+    el('pvModel').value='generic';el('pvModel').dispatchEvent(new p.w.Event('change'));
+    assert.equal(el('pvMuseOptions').hidden,true);
+    assert.equal(el('pvDuration').max,'60');
+    assert.equal(el('pvMode').querySelector('[value="frames"]').disabled,false);
+    assert.deepEqual(p.errors,[]);
+  }finally{p.dom.window.close();}
+});
+
 uiTest('video nodes support catalog sync, manual defaults, scripts and confirmed batch jobs',async()=>{
   const p=await page({preview:false,admin:true});
   try{

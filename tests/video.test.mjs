@@ -34,6 +34,67 @@ async function fixture(t,mock){
   return {headers,app,save,submit,get,post,account,calls,base};
 }
 
+test('Muse2API: reuse existing JSON node, validate frames and duration, query failure without resubmitting',async t=>{
+  const f=await fixture(t,(url,options)=>{
+    if(options.method==='POST')return json({id:'task_test',status:'pending'},202);
+    return json({id:'task_test',status:'failed',error:'暂无未冷却的可用视频账号，请稍后再试或导入新账号',
+      last_error:'超过 30 秒未出现媒体附件: 正在生成，生成好了我就把成品视频发你。private prompt fake-key-for-test',account:'private-account'});
+  });
+  const {node}=await f.save({...config,models:['muse-video-2.0','muse-video','test-video']});
+  assert.deepEqual(node.museModels,['muse-video-2.0','muse-video']);
+  assert.equal(node.supportsMuseDirect,true);
+  const input={...params,model:node.models[0],duration:10,node:node.id,revision:node.revision};
+  assert.equal((await f.submit({...input,duration:31})).status,400);
+  assert.equal((await f.submit({...input,referenceIds:['one','two']})).status,400);
+  assert.equal(f.calls.length,0);
+  const {job}=await f.submit(input);
+  assert.equal(job.status,'running');
+  assert.deepEqual(JSON.parse(f.calls[0].options.body),{model:'muse-video-2.0',prompt:params.prompt,size:'9:16',duration:10,resolution:'720p'});
+  for(let i=0;i<2;i++){
+    const r=await f.post('/api/video/jobs/'+job.id+'/refresh',{});
+    assert.equal(r.job.status,'failed');
+    assert.match(r.job.error,/附件超时/);
+    assert.match(r.job.error,/误判/);
+    assert.match(r.job.error,/暂无可用视频账号/);
+    assert.doesNotMatch(JSON.stringify(r),/private|fake-key/);
+  }
+  assert.deepEqual(f.calls.map(c=>c.options.method),['POST','GET','GET']);
+  assert.equal(f.calls[1].url,config.baseUrl+'/v1/videos/task_test');
+});
+
+test('Muse2API: optional file delivery instruction is separate from the brief and scoped to Muse',async t=>{
+  const f=await fixture(t,()=>json({id:'task_direct',status:'processing'},202));
+  const {node}=await f.save({...config,models:['muse-video-2.0','muse-video','test-video']});
+  for(const model of node.models){
+    const {job}=await f.submit({...params,node:node.id,revision:node.revision,model,requestKey:'delivery-test-'+model.replaceAll('.','-'),museDirect:true});
+    const body=JSON.parse(f.calls.at(-1).options.body);
+    assert.equal(body.prompt,params.prompt);
+    assert.equal(job.prompt,params.prompt);
+    if(model==='test-video')assert.equal(body.extra,undefined);
+    else assert.match(body.extra,/视频附件/);
+  }
+});
+
+test('Muse2API: structured image, missing media is not success, relative media streams without bearer',async t=>{
+  const p=videoPayload('json',{...params,model:'muse-video'},[{mime:'image/png',data:png}]);
+  assert.deepEqual(JSON.parse(p.body).images,[{url:'data:image/png;base64,'+png.toString('base64')}]);
+  const f=await fixture(t,(url,options)=>{
+    if(options.stream)return {status:200,body:Buffer.from('mp4'),headers:{'content-type':'video/mp4'}};
+    if(options.method==='POST')return json({id:'task_123',status:'succeeded',result:{}});
+    return json({id:'task_123',status:'succeeded',result:{url:'/v1/media/demo.mp4?sig=private'}});
+  });
+  const {node}=await f.save({...config,models:['muse-video']});
+  const {job}=await f.submit({...params,model:'muse-video',node:node.id,revision:node.revision});
+  assert.equal(job.status,'uncertain');
+  const r=await f.post('/api/video/jobs/'+job.id+'/refresh',{});
+  assert.equal(r.job.status,'completed');
+  assert.doesNotMatch(JSON.stringify(r),/private/);
+  const response=await f.get('jobs/'+job.id+'/content');
+  assert.equal(await response.text(),'mp4');
+  assert.equal(f.calls.at(-1).url,config.baseUrl+'/v1/media/demo.mp4?sig=private');
+  assert.equal(f.calls.at(-1).options.headers.Authorization,undefined);
+});
+
 test('video: admin settings, catalog, per-node keys and ownership',async t=>{
   const f=await fixture(t,()=>json({data:[{id:'chat'},{id:'test-video'},{id:'veo-3'},{id:'T渠道-sd2.5 1号（测试）'},{id:'test-video'}]}));
   const sync=await f.post('/api/video/catalog',config);

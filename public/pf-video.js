@@ -8,6 +8,13 @@ const pfVideo=(()=>{
   let nodes=[],protocols={},page=1,open=false,submitting=false,version=0,watch=false,timer=0,polling=false;
   let jobs=[],owner='',uploadCache=new WeakMap();
   const current=()=>nodes.find(n=>n.id===$('pvNode').value);
+  const wantsDirect=()=>current()?.museModels?.includes($('pvModel').value)&&$('pvMuseDirect').checked;
+  function checkDirect(){
+    const outdated=wantsDirect()&&current().supportsMuseDirect!==true;
+    $('pvDirectWarning').hidden=!outdated;
+    $('pvSubmit').disabled=!!outdated;
+    return !outdated;
+  }
   async function loadNodes(prefer){
     const before=pfTeamState.user?.id;
     const state=await pfApi('/api/video/nodes');
@@ -25,12 +32,22 @@ const pfVideo=(()=>{
   function paintNode(keep){
     const n=current();
     $('pvModel').innerHTML=opts((n?.models||[]).map(id=>[id,id]),keep);
-    $('pvProtocol').textContent=n?protocols[n.protocol]:'';
     $('pvForm').hidden=!n;
+    paintCapabilities();
+  }
+  function paintCapabilities(){
+    const n=current(),muse=n?.museModels?.includes($('pvModel').value);
+    $('pvProtocol').textContent=muse?'Muse2API · 自动使用 size 传画幅，时长 1–30 秒。支持文生视频或单图参考，不指定尾帧。':n?protocols[n.protocol]:'';
+    $('pvDuration').max=muse?'30':'60';
+    $('pvMuseOptions').hidden=!muse;
+    checkDirect();
     $('pvDuration').disabled=n?.protocol==='size';
     $('pvDurationLabel').hidden=n?.protocol==='size';
-    $('pvMode').querySelector('[value="frames"]').disabled=n?.protocol!=='json';
-    if(n?.protocol!=='json'&&$('pvMode').value==='frames')$('pvMode').value='first';
+    const frames=n?.protocol==='json'&&!muse;
+    $('pvMode').querySelector('[value="frames"]').disabled=!frames;
+    if(!frames&&$('pvMode').value==='frames')$('pvMode').value='first';
+    $('pvMode').querySelector('[value="first"]').textContent=muse?'图生视频 · 单图参考':'图生视频 · 首帧';
+    $('pvFirstLabel').firstChild.textContent=muse?'参考图':'首帧';
     paintMode();
   }
   function paintMode(){
@@ -53,7 +70,7 @@ const pfVideo=(()=>{
         <label>视频 API 密钥<input id="pvKey" type="password" maxlength="4096" autocomplete="new-password"></label>
         <label>请求协议<select id="pvAdapter">${opts(Object.entries(protocols))}</select></label>
         <p class="pf-team-help">仅限公网 HTTPS。按节点文档选择协议；查询使用 GET /videos/{id}。模型同步只读 /models，不验证付费生成权限。</p>
-        <div class="ws-row"><button id="pvCheck" type="button" class="btn-cancel">检测连接</button><button id="pvSync" type="button" class="btn-cancel">同步视频模型</button></div>
+        <div class="ws-row"><button id="pvCheck" type="button" class="btn-cancel">检测模型目录</button><button id="pvSync" type="button" class="btn-cancel">同步视频模型</button></div>
         <label>可选视频模型 · 每行一个 ID<textarea rows="4" id="pvModels" placeholder="可手动粘贴服务商提供的模型 ID"></textarea></label>
         <label>节点默认模型<select id="pvDefault"></select></label>
         <label class="pv-enabled"><input id="pvEnabled" type="checkbox">启用此节点供团队选择</label>
@@ -97,7 +114,7 @@ const pfVideo=(()=>{
           if(kind==='sync'&&result.models.length){
             $('pvModels').value=[...new Set([...models(),...result.models])].join('\n');defaults();
           }
-          feedback.textContent='连接正常，目录 '+result.count+' 项，识别出 '+result.models.length+' 个候选视频模型。'+
+          feedback.textContent='目录可访问，共 '+result.count+' 项，识别出 '+result.models.length+' 个候选视频模型。未验证可用账号或生成额度。'+
             (kind==='check'?'未更改模型列表。':result.models.length?'请核对候选项，选好默认模型后保存。':'未识别的模型请手动填写。');
         }
       }catch(err){feedback.textContent=err.message;}
@@ -129,6 +146,11 @@ const pfVideo=(()=>{
             <div class="ws-row"><button id="pvUseScript" type="button">导入当前分镜</button><label class="ws-check"><input type="checkbox" id="pvBatch">按行批量</label></div>
             <p id="pvBatchHint" class="ws-help" hidden>每个非空行生成一条，共用相同参数和参考帧，每批最多 10 条。</p>
             <label>视频提示词<textarea id="pvPrompt" rows="6" maxlength="8000" placeholder="描述主体、镜头运动、场景变化，也可以从视频分镜页带入…"></textarea></label>
+            <div id="pvMuseOptions" hidden>
+              <label class="ws-check"><input type="checkbox" id="pvMuseDirect" checked>Muse · 仅回传成片</label>
+              <p id="pvDirectWarning" class="pf-team-error" role="alert" hidden>当前后端尚未支持「仅回传成片」。请重启 PixelForge 后端并刷新页面。为避免重复付费，已暂停此模式的提交。</p>
+              <p class="ws-help">额外请求上游省略文字进度，减少提前判定完成的情况。面板仍会查询任务进度。</p>
+            </div>
             <p class="ws-help">请按服务商实际支持的时长、尺寸和模式选择。每条独立计费，价格以上游为准，不自动切换节点或重试。</p>
             <button type="button" id="pvSubmit" class="ws-primary">确认生成 · 1 条</button>
           </fieldset>
@@ -154,10 +176,10 @@ const pfVideo=(()=>{
       return `<article>
         <div class="ws-row"><strong>${label[j.status]||'待核对'} ${j.status==='running'&&j.progress?j.progress+'%':''}</strong><small>${e(new Date(j.created).toLocaleString())}</small></div>
         <p>${e(j.prompt.slice(0,140))}</p>
-        <small>${e(j.nodeName)} · ${e(j.model)} · ${e(j.ratio)} · ${e(j.resolution)} · ${j.duration?j.duration+' 秒':'节点时长'}</small>
+        <small>${e(j.nodeName)} · ${e(j.model)} · ${e(j.ratio)} · ${e(j.resolution)} · ${j.duration?j.duration+' 秒':'节点时长'}${j.museDirect?' · 仅回传成片':''}</small>
         <small>任务 ID：${e(j.upstream||j.id)}</small>
         ${j.error?'<p class="pf-team-error">'+e(j.error)+'</p>':''}
-        <div class="ws-row">${j.upstream&&['running','completed'].includes(j.status)?'<button type="button" data-query="'+e(j.id)+'">查询上游</button>':''}
+        <div class="ws-row">${j.upstream&&['running','completed','failed','uncertain'].includes(j.status)?'<button type="button" data-query="'+e(j.id)+'">查询上游（不重投）</button>':''}
         ${done?'<button type="button" data-play="'+path+'">预览</button><a href="'+path+'?download" download>下载视频</a>':''}</div>
       </article>`;
     }).join('')||'<p class="ws-help">暂无记录。提交后可在此查看进度。</p>';
@@ -199,7 +221,7 @@ const pfVideo=(()=>{
 
 
   async function submit(){
-    if(!pfRequireLogin()||submitting)return;
+    if(!pfRequireLogin()||submitting||!checkDirect())return;
     const n=current(),account=pfTeamState.user.id;
     const msg=$('pvMsg'),input=$('pvPrompt').value.trim(),mode=$('pvMode').value;
     const prompts=$('pvBatch').checked?input.split(/\r?\n/).map(s=>s.trim()).filter(Boolean):[input];
@@ -207,9 +229,11 @@ const pfVideo=(()=>{
     const files=(mode==='frames'?['pvFirst','pvLast']:mode==='first'?['pvFirst']:[]).map(k=>$(k).files[0]);
     const report=text=>{msg.textContent=text;};
     if(!n||!input||prompts.length>10)return report('请选择视频节点、输入提示词，每批最多 10 条。');
-    if(duration!==null&&(!Number.isInteger(duration)||duration<1||duration>60))return report('时长请填写 1–60 整秒。');
+    const limit=Number($('pvDuration').max);
+    if(duration!==null&&(!Number.isInteger(duration)||duration<1||duration>limit))return report('时长请填写 1–'+limit+' 整秒。');
     if(files.some(f=>!f||f.size>9*1024*1024||!['image/png','image/jpeg','image/webp'].includes(f.type)))return report('请补齐参考帧，支持 9 MB 内 PNG、JPEG、WebP。');
     const params={node:n.id,revision:n.revision,model:$('pvModel').value,ratio:$('pvRatio').value,resolution:$('pvResolution').value,duration,confirmed:true,referenceIds:[]};
+    if(wantsDirect())params.museDirect=true;
     const summary=[n.name,params.model,params.ratio,params.resolution,duration?duration+' 秒':'节点时长',files.length+' 张参考帧'].join(' · ');
     if(!confirm('确认提交 '+prompts.length+' 条付费视频任务？\n'+summary+'\n提示词与已选帧将发送给该节点，费用以上游为准。'))return;
     submitting=true;
@@ -270,6 +294,8 @@ const pfVideo=(()=>{
     $('pfTeamName').closest('.form-group').before(button);
     button.onclick=$('pvSetup').onclick=()=>settings().catch(error);
     $('pvNode').onchange=()=>paintNode();
+    $('pvModel').onchange=paintCapabilities;
+    $('pvMuseDirect').onchange=checkDirect;
     $('pvMode').onchange=$('pvBatch').onchange=$('pvPrompt').oninput=paintMode;
     $('pvUseScript').onclick=()=>{try{useScript();}catch(err){error(err);}};
     for(const id of ['pvFirst','pvLast'])$(id).onchange=()=>{
