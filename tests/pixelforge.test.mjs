@@ -19,6 +19,212 @@ if(!artifactsReady)console.log('[skip] public/pixelforge.html is missing; run np
 const uiTest=(name,fn)=>test(name,{skip:artifactsReady?false:'requires npm run build:original'},fn);
 
 const tick=()=>new Promise(r=>setTimeout(r,15));
+
+uiTest('bootstrap retries a temporary failure and dismisses the locked modal after recovery',async()=>{
+  const p=await page({preview:false,admin:true});
+  try{
+    const fetch=p.w.fetch,doc=p.w.document;
+    let n=0;
+    p.w.fetch=async(url,opts)=>{
+      assert.equal(url,'/api/bootstrap');
+      assert.equal(opts.cache,'no-store');
+      if(++n===1)throw new TypeError('Failed to fetch');
+      return fetch(url,opts);
+    };
+    await p.w.pfConnectPanel();
+    assert.equal(n,2);
+    assert.equal(doc.getElementById('pfTeamModal').style.display,'none');
+    assert.equal(doc.getElementById('pfTeamModal').dataset.locked,'0');
+  }finally{p.dom.window.close();}
+});
+
+uiTest('bootstrap stops after three failures and allows a single manual reconnect to login',async()=>{
+  const p=await page({preview:false,admin:false});
+  try{
+    let n=0;
+    const doc=p.w.document;
+    p.w.fetch=async()=>{
+      if(++n<=3)throw new TypeError('Failed to fetch');
+      return {ok:true,json:async()=>({user:null,setup:false})};
+    };
+    await p.w.pfConnectPanel();
+    assert.equal(n,3);
+    const btn=doc.getElementById('pfRetryConnection');
+    btn.click();btn.click();await tick();
+    assert.equal(n,4);
+    assert.ok(doc.getElementById('pfAuthForm'));
+    assert.equal(doc.getElementById('pfTeamTitle').textContent,'登录 PixelForge');
+  }finally{p.dom.window.close();}
+});
+
+uiTest('bootstrap displays configuration errors immediately without replaying the request',async()=>{
+  const p=await page({preview:false,admin:true});
+  try{
+    let n=0;
+    p.w.fetch=async()=>{n++;return {ok:false,status:400,json:async()=>({error:'访问地址与网站配置不一致'})};};
+    await p.w.pfConnectPanel();
+    assert.equal(n,1);
+    assert.match(p.w.document.getElementById('pfTeamBody').textContent,/HTTP 400.*访问地址/);
+  }finally{p.dom.window.close();}
+});
+
+uiTest('team profile editor reuses assigned images and product DNA, without persisting image data in the profile',async()=>{
+  const p=await page({preview:false,admin:true});
+  try{
+    const doc=p.w.document,el=id=>doc.getElementById(id);
+    const click=key=>doc.querySelector('[data-cat="'+key+'"]').click();
+    const profiles=[];
+    p.run("referenceImages=[location.origin+'/media/goods',location.origin+'/media/person'];updateTabs('i2i');pfStudioRestore({roles:['product','model'],skill:'auto',dna:'袖口拼接',layout:''})");
+    p.w.fetch=async(url,opts={})=>{
+      assert.equal(url,'/api/catalog');
+      if(opts.method==='POST'){
+        const item={...JSON.parse(opts.body),id:'saved-'+profiles.length,owner:'test-admin',version:1};
+        profiles.push(item);return {ok:true,json:async()=>item};
+      }
+      return {ok:true,json:async()=>({profiles})};
+    };
+    doc.querySelector('[data-tab="catalog"]').click();await tick();
+    for(const [k,name] of [['product','我的衣服'],['model','人物']]){
+      click(k);await tick();click('new');await tick();
+      el('pcName').value=name;el('pcImport').click();await tick();el('pcSave').click();await tick();
+      assert.equal(profiles.at(-1)?.name,name);
+    }
+    assert.equal(profiles[0].dna,'袖口拼接');
+    assert.deepEqual(profiles[0].refs,[{role:'product',id:'goods'}]);
+    assert.deepEqual(profiles[1].refs,[{role:'model',id:'person'}]);
+    assert.ok(!JSON.stringify(profiles).includes('/media/'));
+    assert.match(el('pcSelection').textContent,/我的衣服.*人物/s);
+    assert.deepEqual(p.errors,[]);
+  }finally{p.dom.window.close();}
+});
+
+
+uiTest('shared paging, node history and comparison are reachable; comparison requires confirmation',async()=>{
+  const p=await page({preview:false,admin:true});
+  try{
+    const doc=p.w.document,btn=key=>doc.querySelector('[data-team-action="'+key+'"]');
+    const tasks=['a','b'].map(id=>({id,owner_id:'test-admin',owner_name:'Admin',model:'shirt',status:'completed',prompt:'照片',result_ids:['asset-'+id],size:'auto'}));
+    const seen=[];
+    p.w.fetch=async(url,opts={})=>{
+      const route=new URL(url,p.w.location.href),page=Number(route.searchParams.get('page'));
+      const pagination={total:38,page,pages:2,localBytes:1024};
+      let data;
+      if(route.pathname==='/api/assets')data={assets:[{id:'a',name:'上衣'+page,owner_name:'Admin'}],pagination};
+      if(route.pathname==='/api/tasks')data={tasks,pagination};
+      if(route.pathname==='/api/node-report')data={active:1,waiting:3,rows:[{name:'主节点',model:'a',total:2,failed:1,completed:1,unavailable:1,uncertain:0}]};
+      if(route.pathname==='/api/studio/review'){
+        seen.push(JSON.parse(opts.body));data={scope:'2 张',report:'<b>候选 2</b>'};
+      }
+      return {ok:true,json:async()=>data};
+    };
+    await p.run('pfShowAssets()');
+    doc.querySelector('#pfAssetPager button:last-child').click();await tick();
+    assert.match(doc.querySelector('#pfSharedGrid').textContent,/上衣2/);
+    await p.run('pfShowTasks()');
+    btn('monitor').click();await tick();
+    assert.match(doc.querySelector('#pfStatsBody').textContent,/50%/);
+    doc.getElementById('pfStatsBack').click();await tick();
+    doc.querySelectorAll('[data-history-item]').forEach(i=>i.click());
+    p.w.confirm=()=>false;btn('compare').click();await tick();
+    assert.equal(seen.length,0);
+    p.w.confirm=()=>true;btn('compare').click();await tick();
+    assert.deepEqual(seen,[{kind:'compare',taskIds:['a','b']}]);
+    assert.equal(doc.querySelector('.pf-review-report').textContent,'<b>候选 2</b>');
+    assert.deepEqual(p.errors,[]);
+  }finally{p.dom.window.close();}
+});
+
+uiTest('ad draft: restore a pending controlled test without auto-submit, preserve request key and skip stale versions',async()=>{
+  const stored='pf.adDraft.v1.test-admin';
+  const requests=[];
+  async function open(snapshot,version=1){
+    const p=await page({preview:false,admin:true});
+    if(snapshot)p.w.sessionStorage.setItem(stored,snapshot);
+    const doc=p.w.document;
+    p.w.confirm=()=>true;
+    p.w.fetch=async(url,opts={})=>{
+      if(url==='/api/catalog')return {ok:true,json:async()=>({profiles:[{kind:'product',id:'prod',name:'裙子',owner:'test-admin',version,refs:[{id:'a',role:'product'}]}]})};
+      assert.equal(url,'/api/tasks/suite');
+      requests.push(JSON.parse(opts.body));
+      if(requests.length===1)throw Error('lost');
+      return {ok:true,json:async()=>({tasks:[{},{}]})};
+    };
+    doc.querySelector('[data-tab="catalog"]').click();await tick();
+    return {...p,el:id=>doc.getElementById(id),click:async key=>{doc.querySelector('[data-cat="'+key+'"]').click();await tick();}};
+  }
+  const a=await open();
+  let snapshot;
+  try{
+    await a.click('select:prod');
+    const axis=a.el('pcAxis');axis.value='scene';axis.dispatchEvent(new a.w.Event('change'));
+    await a.click('local');
+    const edit=a.el('pcDraft').querySelector('textarea');
+    edit.value='自然窗光';edit.dispatchEvent(new a.w.Event('input',{bubbles:true}));
+    assert.match(a.w.sessionStorage.getItem(stored),/自然窗光/);
+    a.el('pcDraft').querySelectorAll('input')[1].click();
+    await a.click('submit');
+    snapshot=a.w.sessionStorage.getItem(stored);
+    assert.equal(JSON.parse(snapshot).requestKey,requests[0].requestKey);
+    assert.match(requests[0].prompts[0].prompt,/仅改变场景背景/);
+  }finally{a.dom.window.close();}
+  const b=await open(snapshot);
+  try{
+    assert.equal(requests.length,1);
+    assert.equal(b.el('pcAxis').value,'scene');
+    assert.equal(b.el('pcDraft').querySelector('textarea').value,'自然窗光');
+    await b.click('submit');
+    assert.deepEqual(requests[1],requests[0]);
+    assert.equal(b.w.sessionStorage.getItem(stored),null);
+  }finally{b.dom.window.close();}
+  const c=await open(snapshot,2);
+  try{
+    assert.equal(c.el('pcDraft').childElementCount,0);
+    assert.equal(requests.length,2);
+  }finally{c.dom.window.close();}
+});
+
+uiTest('catalog combines product and model, edits AI concepts and reconciles an uncertain group without re-keying',async()=>{
+  const p=await page({preview:false,admin:true});
+  try{
+    const doc=p.w.document,el=id=>doc.getElementById(id);
+    const click=action=>doc.querySelector('[data-cat="'+action+'"]').click();
+    const profiles=['product','model'].map(kind=>({kind,id:kind,name:kind+' <b>',owner:'test-admin',notes:'素材说明',dna:kind==='product'?'保留灯笼袖':'',refs:[{id:kind+'1',role:kind}]}));
+    const requests=[];
+    p.w.safeReadImageMeta=async()=>({width:100,height:120});
+    p.w.fetch=async(url,opts={})=>{
+      const body=opts.body&&JSON.parse(opts.body);
+      if(url==='/api/catalog')return {ok:true,json:async()=>({profiles})};
+      requests.push({url,body});
+      if(url==='/api/workspace/assist')return {ok:true,json:async()=>({variants:['湖畔','餐厅','田野']})};
+      if(requests.length===2)throw Error('lost');
+      return {ok:true,json:async()=>({tasks:[{id:1},{id:2}]})};
+    };
+    doc.querySelector('[data-tab="catalog"]').click();await tick();
+    assert.ok(el('pcList').textContent.includes('product <b>'));
+    for(const key of ['select:product','model','select:model','local']){click(key);await tick();}
+    assert.equal(el('pcDraft').querySelectorAll('textarea').length,3);
+    assert.equal(requests.length,0);
+    p.w.confirm=()=>true;p.run("pfTeamState.textModel='vision'");
+    click('ai');await tick();
+    assert.deepEqual(requests[0].body.images.map(r=>r.role),['product','model']);
+    assert.ok(requests[0].body.prompt.includes('保留灯笼袖'));
+    el('pcDraft').querySelector('textarea').value='手动修改';
+    el('pcDraft').querySelectorAll('input')[1].checked=false;
+    p.w.confirm=()=>false;click('submit');await tick();assert.equal(requests.length,1);
+    p.w.confirm=()=>true;click('submit');await tick();click('submit');await tick();click('submit');
+    assert.equal(requests.length,3);assert.deepEqual(requests[1],requests[2]);
+    assert.deepEqual(requests[1].body.referenceIds,['product1','model1']);
+    assert.equal(requests[1].body.prompts.length,2);
+    assert.match(requests[1].body.prompts[0].prompt,/手动修改/);
+    assert.match(requests[1].body.prompts[1].prompt,/田野/);
+    click('single:0');await tick();
+    assert.equal(el('pfCreativeGoal').value,'tryon');
+    assert.match(el('prompt').value,/手动修改/);
+    assert.equal(p.run('pfStudioData().dna'),'保留灯笼袖');
+    assert.deepEqual(p.errors,[]);
+  }finally{p.dom.window.close();}
+});
+
 async function page({preview=true,admin=false,defaultModel='my-image-model',imageModels=[defaultModel],preference='',defaultPreference='',platformPreference='',languagePreference='',goalPreference=''}={}){
   const errors=[],requests=[];
   const vc=new VirtualConsole();vc.on('jsdomError',e=>errors.push(e.message));vc.on('error',(...args)=>errors.push(args.join(' ')));
@@ -39,7 +245,7 @@ async function page({preview=true,admin=false,defaultModel='my-image-model',imag
     const data=String(url)==='/api/settings'?{teamName:'测试团队',baseUrl:'https://example.test/v1',model:defaultModel,imageModels,textModel:'',hasKey:true,editEnabled:true}:state;
     return {ok:true,status:200,json:async()=>data};
   };
-  for(const file of ['pixelforge.js','pf-actions.js','pf-team.js','pf-goals.js'])new Script(readFileSync(new URL('../public/'+file,import.meta.url),'utf8'),{filename:file}).runInContext(dom.getInternalVMContext());
+  for(const file of ['pixelforge.js','pf-actions.js','pf-team.js','pf-goals.js','pf-studio.js','pf-catalog.js','pf-workspace.js','pf-video.js'])new Script(readFileSync(new URL('../public/'+file,import.meta.url),'utf8'),{filename:file}).runInContext(dom.getInternalVMContext());
   await tick();
   return {dom,w,errors,requests,run:code=>new Script(code).runInContext(dom.getInternalVMContext())};
 }
@@ -1031,10 +1237,14 @@ uiTest('node pool is collapsed below the image model and administrators can insp
 
 uiTest('output format picker shows GIF fields and freezes options into queued payloads',async()=>{
  const p=await page({preview:false,admin:true});try{
+  const node={id:'gif-a',name:'GIF 节点',hasKey:true,enabled:true,formatEnabled:true,protocol:'openai-images',imageModels:['my-image-model']};
+  p.w.pfSyncState({imageNodes:[node,{...node,id:'gif-b',name:'已暂停节点',gifPaused:true}]});
   const d=p.w.document,select=d.getElementById('pfOutputFormat');assert.equal(select.value,'auto');assert.equal(d.getElementById('pfGifSettings').hidden,true);
   select.value='gif';select.dispatchEvent(new p.w.Event('change'));d.getElementById('pf_frame_count').value='8';d.getElementById('pf_frame_duration_ms').value='120';d.getElementById('prompt').value='动态商品展示';
-  assert.equal(d.getElementById('pfGifSettings').hidden,false);const task=p.w.buildQueueTask();assert.equal(task.payload.output_format,'gif');assert.equal(task.payload.frame_count,'8');
-  select.value='png';select.dispatchEvent(new p.w.Event('change'));assert.equal(task.payload.output_format,'gif');assert.equal(p.w.pfOutputOptions().frame_count,undefined);assert.deepEqual(p.errors,[]);
+  assert.equal(d.getElementById('pfGifSettings').hidden,false);assert.match(d.getElementById('pfFormatHint').textContent,/GIF 节点/);assert.doesNotMatch(d.getElementById('pfFormatHint').textContent,/已暂停节点/);const task=p.w.buildQueueTask();assert.equal(task.payload.output_format,'gif');assert.equal(task.payload.frame_count,'8');
+  select.value='png';select.dispatchEvent(new p.w.Event('change'));assert.equal(task.payload.output_format,'gif');assert.equal(p.w.pfOutputOptions().frame_count,undefined);
+  p.w.pfSyncState({imageNodes:[{...node,gifPaused:true}]});assert.equal(select.querySelector('option[value=gif]').disabled,true);assert.equal(select.querySelector('option[value=png]').disabled,false);
+  assert.deepEqual(p.errors,[]);
  }finally{p.dom.window.close();}
 });
 
@@ -1099,5 +1309,166 @@ uiTest('Gemini model is selectable and node editor saves its protocol without ex
     p.w.pfSyncState({imageNodes:nodes});p.w.pfEditPoolNode('gemini-node');const form=doc.getElementById('pfNodeForm');assert.equal(form.elements.protocol.value,'gemini');assert.equal(form.elements.apiKey.value,'');
     let saved;p.w.pfApi=async(url,opts)=>{saved={url,...opts};return {imageNodes:nodes};};await p.w.pfSaveNodeForm(form);assert.equal(saved.body.protocol,'gemini');assert.equal(saved.body.imageModels[0],model);
     p.run("applyModel(findModelByBaseValue('gemini-3.1-flash-image','gpt25').model)");assert.equal(doc.getElementById('mainModelSelect').value,model);assert.deepEqual(p.errors,[]);
+  }finally{p.dom.window.close();}
+});
+
+uiTest('studio: roles, confirmed notes, queue and changed sources stay consistent without paid generation',async()=>{
+  const p=await page({preview:false,admin:true});
+  try{
+    const doc=p.w.document;const calls=[];
+    p.run("referenceImages=['/media/person','/media/product','/media/ad'];pfTeamState.textModel='vision';renderPreviews()");
+    await tick();
+    const select=(selector,value)=>{const el=doc.querySelector(selector);el.value=value;el.dispatchEvent(new p.w.Event('change',{bubbles:true}));};
+    select('[data-studio-ref="0"]','model');select('[data-studio-ref="2"]','layout');
+    select('#pfStudioSkill','fashion');
+    p.w.fetch=async(url,options)=>{
+      const body=JSON.parse(options.body);calls.push({url,body});
+      return {ok:true,json:async()=>({kind:body.kind,scope:'仅供测试',report:'<img id="shouldNotRender">',action:body.kind==='dna'?'灯笼袖':'右侧留白'})};
+    };
+    await p.w.pfStudioAnalyze('dna');
+    assert.equal(calls[0].url,'/api/studio/review');
+    assert.deepEqual(calls[0].body.images,[{id:'product',role:'product'}]);
+    assert.equal(doc.getElementById('shouldNotRender'),null);
+    assert.equal(p.w.pfPromptContext().studio.dna,'');
+    doc.getElementById('pfReviewApply').click();
+    await p.w.pfStudioAnalyze('layout');
+    assert.deepEqual(calls[1].body.images.map(i=>i.id),['product','ad']);
+    doc.getElementById('pfReviewApply').click();
+    assert.equal(p.w.pfPromptContext().studio.skill,'fashion');
+    doc.getElementById('prompt').value='试穿';
+    const task=p.run('buildQueueTask()');
+    assert.match(task.payload.prompt,/图1 模特姿势.*图2 商品实拍.*图3 广告版式/);
+    assert.match(task.payload.prompt,/灯笼袖/);assert.match(task.payload.prompt,/右侧留白/);
+    assert.equal(p.w.pfStudioQueuePrompt(task.payload.prompt),task.payload.prompt);
+    p.run('referenceImages.shift();renderPreviews()');await tick();
+    assert.equal(p.w.pfPromptContext().studio.dna,'');assert.equal(p.w.pfPromptContext().studio.roles[0],'product');
+    assert.throws(()=>p.w.pfStudioQueuePrompt(task.payload.prompt),/约束已变更/);
+    assert.equal(calls.length,2);assert.deepEqual(p.errors,[]);
+  }finally{p.dom.window.close();}
+});
+
+uiTest('studio QC uses the actual result task, only after a click, without generation',async()=>{
+  const p=await page({preview:false,admin:true});
+  try{
+    const doc=p.w.document;let calls=0;
+    p.run("pfTeamState.textModel='vision';pfReferenceCache.set('data:image/png;base64,A',Promise.resolve('result'));pfStudioRecordResult('result','task-123')");
+    p.w.fetch=async(url,options)=>{
+      calls++;assert.equal(url,'/api/studio/review');assert.deepEqual(JSON.parse(options.body),{kind:'qc',taskId:'task-123'});
+      return {ok:true,json:async()=>({kind:'qc',report:'袖口偏差',action:'还原袖口',scope:'1 张'})};
+    };
+    const img=doc.getElementById('mainImage');img.src='data:image/png;base64,A';img.style.display='block';await tick();
+    const btn=doc.getElementById('pfResultQC');assert.equal(btn.hidden,false);
+    p.w.confirm=()=>false;btn.click();assert.equal(calls,0);
+    p.w.confirm=()=>true;btn.click();await tick();assert.equal(calls,1);
+    assert.equal(doc.getElementById('pfReviewAction').value,'还原袖口');assert.equal(p.run('generationQueue.length'),0);
+    p.w.fetch=async url=>{
+      assert.equal(url,'/api/tasks/task-123');
+      return {ok:true,json:async()=>({task:{id:'task-123',result_ids:['result']}})};
+    };
+    p.w.pfReadTaskResult=async id=>{assert.equal(id,'result');return 'data:image/png;base64,AAAA';};
+    img.src='data:image/png;base64,BBBB';
+    doc.getElementById('pfReviewRepair').click();await tick();
+    assert.equal(doc.getElementById('inpaintBg').src,'data:image/png;base64,AAAA');
+    assert.equal(doc.getElementById('inpaintPrompt').value,'还原袖口');
+    assert.equal(p.run('generationQueue.length'),0);
+    assert.deepEqual(p.errors,[]);
+  }finally{p.dom.window.close();}
+});
+
+uiTest('studio ignores late analysis and keeps batch references separate from product DNA',async()=>{
+  const p=await page({preview:false,admin:true});
+  try{
+    p.run("fixedReferenceImages=['/media/product'];batchReferenceImages=['/media/person-1','/media/person-2'];pfTeamState.textModel='vision';switchToBatch()");
+    let sent,resolve;
+    p.w.fetch=async(url,opts)=>{
+      sent=JSON.parse(opts.body);
+      return new Promise(done=>{resolve=()=>done({ok:true,json:async()=>({kind:'dna',action:'old',report:'old'})});});
+    };
+    const job=p.w.pfStudioAnalyze('dna');await tick();
+    assert.deepEqual(sent.images,[{id:'product',role:'product'}]);
+    p.run("fixedReferenceImages=['/media/changed']");resolve();await job;
+    assert.equal(p.w.document.getElementById('pfReviewApply'),null);
+    assert.match(p.w.document.getElementById('pfTeamBody').textContent,/已变化/);
+    assert.equal(p.w.pfPromptContext().studio,undefined);assert.deepEqual(p.errors,[]);
+  }finally{p.dom.window.close();}
+});
+
+uiTest('team workspaces: clone by style, transfer roles and settings without submitting generation',async()=>{
+ const p=await page({preview:false,admin:true});
+ try{
+   const d=p.w.document,click=sel=>d.querySelector(sel).click(),calls=[];
+   p.run("pfTeamState.textModel='vision';referenceImages=['/media/ad','/media/dress'];renderPreviews();pfStudioRestore({roles:['layout','product'],skill:'auto',layout:'',dna:''})");
+   p.w.confirm=()=>true;p.w.safeReadImageMeta=async()=>({width:10,height:20});
+   p.w.fetch=async(url,options)=>{calls.push([url,JSON.parse(options.body)]);return {ok:true,json:async()=>({report:'逆光',action:'黄昏的侧逆光'})};};
+   click('[data-tab="clone"]');click('[data-ws="fromImage"]');click('[data-ws="style"]');
+   click('[data-ws="analyze"]');await tick();
+   assert.equal(calls[0][1].kind,'style');
+   assert.deepEqual(calls[0][1].images.map(i=>i.id),['dress','ad']);
+   assert.equal(d.getElementById('wsAction').value,'黄昏的侧逆光');
+   click('[data-ws="toImage"]');await tick();
+   assert.match(d.getElementById('prompt').value,/黄昏/);
+   assert.deepEqual(Array.from(p.w.pfPromptContext().studio.roles),['product','brand']);
+   assert.equal(d.getElementById('pfWorkDesk').hidden,true);
+   assert.equal(calls.length,1);assert.equal(p.run('generationQueue.length'),0);assert.deepEqual(p.errors,[]);
+ }finally{p.dom.window.close();}
+});
+uiTest('workspace knowledge, threads, drafts and prompt destinations are isolated',async()=>{
+ const p=await page({preview:false,admin:true});
+ try{
+   const doc=p.w.document,click=sel=>doc.querySelector(sel).click(),field=id=>doc.getElementById(id),calls=[];
+   p.w.confirm=()=>true;
+   p.w.fetch=async(url,options)=>{calls.push([url,JSON.parse(options.body)]);return {ok:true,json:async()=>({answer:'主图 <img id="unsafe">'})};};
+   click('[data-tab="projects"]');field('wsNotes').value='保留领口';click('[data-ws="saveNotes"]');
+   click('[data-tab="chat"]');field('wsChatInput').value='策划';click('[data-ws="send"]');await tick();
+   assert.equal(calls[0][1].notes,'保留领口');assert.equal(field('unsafe'),null);
+   field('wsChatInput').value='改一版';click('[data-ws="send"]');await tick();assert.equal(calls[1][1].history.length,1);
+   click('[data-ws="script:0"]');click('[data-ws="storyboard"]');await tick();assert.equal(calls[2][1].duration,15);
+   click('[data-ws="saveDraft"]');assert.equal(field('wsDrafts').children.length,1);
+   click('[data-tab="projects"]');field('wsNewName').value='新款';click('[data-ws="newProject"]');
+   assert.equal(field('wsNotes').value,'');
+   click('[data-tab="chat"]');assert.equal(field('wsMessages').querySelectorAll('article').length,0);
+   click('[data-tab="library"]');click('[data-ws="use:0"]');assert.match(field('wsChatInput').value,/领口/);
+   assert.equal(calls.length,3);assert.deepEqual(p.errors,[]);
+ }finally{p.dom.window.close();}
+});
+
+uiTest('video nodes support catalog sync, manual defaults, scripts and confirmed batch jobs',async()=>{
+  const p=await page({preview:false,admin:true});
+  try{
+    const doc=p.w.document,el=id=>doc.getElementById(id),click=sel=>doc.querySelector(sel).click(),calls=[];
+    let nodes=[];
+    p.w.fetch=async(url,opts={})=>{
+      const b=opts.body?JSON.parse(opts.body):null;
+      calls.push({url,b});
+      let response;
+      if(url==='/api/video/nodes'&&b){
+        const {apiKey,...safe}=b;
+        nodes=[{...safe,id:'n1',revision:1}];response={node:nodes[0]};
+      }else if(url==='/api/video/nodes')response={nodes,protocols:{json:'JSON',form:'表单'}};
+      else if(url==='/api/video/catalog')response={models:['test-video'],count:3};
+      else if(url==='/api/video/jobs')response={job:{status:'running'}};
+      else response={jobs:[],more:false};
+      return {ok:true,json:async()=>response};
+    };
+    click('[data-tab="scripts"]');el('wsVideoOutput').value='第一幕\n第二幕';
+    click('[data-ws="toVideo"]');await tick();
+    assert.equal(el('pvPrompt').value,'第一幕\n第二幕');assert.equal(el('pvDuration').value,'15');
+    assert.equal(el('pvForm').hidden,true);
+    el('pvSettingsEntry').click();await tick();
+    el('pvName').value='节点';el('pvKey').value='test-only';el('pvBase').value='https://video.example.test/v1';
+    el('pvModels').value='manual-id';el('pvSync').click();await tick();
+    assert.equal(el('pvModels').value,'manual-id\ntest-video');
+    el('pvDefault').value='test-video';el('pvSave').click();await tick();
+    assert.equal(el('pvModel').value,'test-video');assert.equal(el('pvForm').hidden,false);
+    assert.equal(el('pvKey').value,'');
+    p.w.confirm=()=>false;
+    el('pvSubmit').click();await tick();
+    const jobs=()=>calls.filter(c=>c.url==='/api/video/jobs');
+    assert.equal(jobs().length,0);
+    p.w.confirm=()=>true;el('pvBatch').click();el('pvSubmit').click();await tick();
+    assert.deepEqual(jobs().map(j=>j.b.prompt),['第一幕','第二幕']);
+    assert.equal(jobs()[0].b.model,'test-video');assert.equal(jobs()[0].b.duration,15);
+    assert.notEqual(jobs()[0].b.requestKey,jobs()[1].b.requestKey);
+    assert.deepEqual(p.errors,[]);
   }finally{p.dom.window.close();}
 });

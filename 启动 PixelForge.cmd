@@ -1,4 +1,2 @@
 @echo off
-cd /d "%~dp0"
-node --env-file-if-exists=.env server.mjs
-pause
+call "%~dp0scripts\start-desktop.cmd"

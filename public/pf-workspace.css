@@ -1,0 +1,105 @@
+/* Keep workspace navigation usable when the team header wraps. */
+#pfWorkNav {display:flex;gap:6px;flex:none;align-items:center;overflow:auto;padding:6px 20px;background:var(--bg-panel,#fff);border-bottom:1px solid #93aed633}
+#pfWorkNav button,#pfWorkDesk button {font:inherit;font-size:13px;font-weight:550;color:var(--text-main,#263957);background:transparent;border:1px solid #7695c442;border-radius:9px;cursor:pointer;padding:9px 14px;line-height:1.4}
+#pfWorkNav button{flex:none;border-color:transparent}
+#pfWorkNav button:last-child{margin-left:auto}
+#pfWorkNav button:hover,#pfWorkDesk button:hover {background:#4279ff10;color:#2661df}
+#pfWorkNav button[aria-pressed=true],#pfWorkDesk button[aria-pressed=true] {color:#245dde;background:#337aff16}
+#pfWorkDesk .ws-primary {background:#2563eb;color:white;border-color:#2563eb}
+#pfWorkDesk .ws-primary:hover {background:#164fca;color:white}
+#pfWorkDesk button:disabled {opacity:.6;cursor:wait}
+#pfWorkDesk :focus-visible,#pfWorkNav :focus-visible {outline:2px solid #2563eb;outline-offset:2px}
+#pfWorkDesk[hidden],#pfWorkDesk [hidden],.main-layout.ws-covered {display:none!important}
+#pfWorkDesk {flex:1;min-height:0;overflow-y:auto;color:var(--text-main,#213552);font-size:14px;position:relative}
+#pfWorkDesk .ws-inner {max-width:1240px;margin:0 auto;padding:18px 24px 40px}
+#pfWorkDesk .ws-title {margin-bottom:16px}
+#pfWorkDesk h2 {font-size:21px;margin:0}
+#pfWorkDesk h3 {font-size:16px;margin:0}
+#wsStatus {color:#2864d9}
+#pcList{display:grid;gap:8px;max-height:54vh;overflow:auto}
+#pcList article,#pcSelection>div{display:flex;align-items:center;gap:10px}
+#pcList .pc-item{flex:1;min-width:0;display:flex;align-items:center;gap:12px;text-align:left;padding:9px}
+#pcList .pc-item span,#pcSelection b{flex:1;overflow-wrap:anywhere}
+#pcList .pc-item small{display:block;margin-top:3px}
+#pcList img,#pcSelection img{object-fit:contain;width:52px;height:60px;background:#7897c414;border-radius:7px}
+#pcList .pc-empty{border:1px dashed #739eef95;padding:32px 18px;text-align:center;border-radius:12px}
+#pcSelection{display:grid;gap:10px;font-size:13px;padding:14px;border-radius:12px;background:#4279ff0a}
+#pcSelection>div{min-height:38px}
+#pcSelection small{flex:none}
+#pcSelection img{width:36px;height:42px}
+#pcIdeas{display:grid;grid-template-columns:repeat(auto-fit,minmax(115px,1fr));gap:8px}
+#pcIdeas label{cursor:pointer;padding:10px;border:1px solid #7695c436;border-radius:9px}
+#pcIdeas label:has(:checked){background:#4279ff0c;color:#2968dc;border-color:#4279ff70}
+#pcDraft,#pcDraft article{display:grid;gap:12px;min-width:0}
+#pcDraft article{padding:12px 0;border-top:1px solid #7695c436}
+#pcDraft summary{cursor:pointer;color:#306adc;font-size:13px}
+#pcDraft p{white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;line-height:1.7}
+#pcDraft textarea{width:100%;font-size:13px}
+#pcStatus,#pcMsg{font-size:13px;line-height:1.55;margin:0;color:#306adc;overflow-wrap:anywhere}
+#pcDraft:empty,#pcStatus:empty,#pcMsg:empty{display:none}
+#pcForm{max-width:100%}
+#pcForm input,#pcForm textarea{min-width:0;width:100%;box-sizing:border-box}
+#pcForm textarea{font:inherit;color:inherit;background:var(--bg-input,white);padding:11px;border-radius:9px;border:1px solid #7994c651;resize:vertical}
+#pcPics{display:flex;gap:12px;flex-wrap:wrap}
+#pcPics figure{margin:0;display:grid;gap:5px;position:relative;font-size:12px;text-align:center}
+#pcPics img{width:92px;height:96px;object-fit:contain;background:#7897c414;border-radius:8px}
+#pcPics button{position:absolute;top:0;right:0;color:white;background:#243559bc;border-radius:50%;width:22px;height:22px;cursor:pointer;border:none}
+#pcPics select{font-size:12px;padding:3px}
+@media(max-width:780px){#pcRoot.ws-grid{grid-template-columns:minmax(0,1fr)}}
+#wsCurrent {margin-left:auto;max-width:40%;overflow-wrap:anywhere}
+#pfWorkDesk .ws-grid {display:grid;grid-template-columns:1fr 1.1fr;gap:20px;align-items:start}
+#pfWorkDesk .ws-chat {grid-template-columns:minmax(220px,0.4fr) minmax(0,1fr)}
+#pfWorkDesk .ws-card {display:flex;flex-direction:column;min-width:0;gap:16px;padding:22px;border-radius:18px;background:var(--bg-panel,#fff);border:var(--glass-border);box-shadow:var(--shadow-sm)}
+#pfWorkDesk .ws-row {display:flex;gap:10px;align-items:center;justify-content:space-between;flex-wrap:wrap}
+#pfWorkDesk .ws-seg {display:flex;gap:5px;flex-wrap:wrap}
+#pfWorkDesk .ws-help,#pfWorkDesk small,#wsSettings,#wsStats {font-size:12px;color:var(--text-secondary,#65778d);line-height:1.7;margin:0}
+#pfWorkDesk label {display:flex;flex-direction:column;gap:8px;font-weight:550;font-size:13px}
+#pfWorkDesk .ws-check {flex-direction:row;align-items:center}
+#pfWorkDesk :is(select,textarea,input[type=text],input[type=search]) {padding:11px 12px;border-radius:9px;border:1px solid #7994c651;background:var(--bg-input,white);color:inherit;font:inherit;font-weight:400;line-height:1.6;max-width:100%;min-width:0;resize:vertical}
+#pfWorkDesk .ws-group {display:grid;gap:12px}
+#pfWorkDesk .ws-drop {padding:24px 12px;display:grid;gap:6px;font-size:14px;justify-items:center;color:#245fe4;background:#558fff09;border:1.5px dashed #739eefab;border-radius:14px}
+#pfWorkDesk .ws-group:focus-within .ws-drop {border-color:#336fff;background:#4283ff0f}
+.ws-thumbs,#wsChatRefs {display:flex;flex-wrap:wrap;gap:9px}
+.ws-thumbs figure{margin:0;position:relative}
+.ws-thumbs img,#wsChatRefs img {display:block;width:70px;height:78px;object-fit:contain;border-radius:9px;background:#e5eeff70}
+#pfWorkDesk .ws-thumbs button {position:absolute;right:-4px;top:-4px;background:#1e3154cc;color:white;padding:0;border-radius:50%;width:20px;height:20px}
+#wsReport,#wsMessages article,#wsMessages .ws-question,#wsCards p{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.75}
+#wsReport:not(:empty),#wsMessages .ws-question{border-radius:12px;background:#457cff0e;padding:14px}
+#wsReport:empty {display:none}
+#wsMessages {max-height:43vh;overflow:auto;display:grid;gap:14px}
+#wsMessages .ws-question {justify-self:end;max-width:88%;background:#3976f316}
+#wsProjects,#wsThreads,#wsDrafts {display:grid;gap:8px;max-height:34vh;overflow:auto}
+#pfWorkDesk :is(#wsProjects,#wsThreads,#wsDrafts) button{text-align:left;overflow-wrap:anywhere}
+#wsCards{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(310px,100%),1fr));gap:16px;margin-top:18px}
+#wsCards p{margin:0;max-height:165px;overflow:auto;font-size:13px}
+#wsCards article>button {margin-top:auto}
+#wsQuery{flex:1}
+@media(max-width:800px){
+ #pfWorkNav {padding:5px 8px}
+ #pfWorkNav button {padding:7px 10px}
+ #pfWorkDesk .ws-inner {padding:12px}
+ #pfWorkDesk .ws-grid {grid-template-columns:minmax(0,1fr);gap:12px}
+ #pfWorkDesk .ws-card {padding:15px}
+ #wsQuery{flex-basis:100%}
+}
+
+/* Video settings and the video task area */
+#pvSettingsEntry{width:100%;margin-bottom:14px;color:#265dc5;background:#537fff0d;border:1px solid #6085ff47}
+.pv-settings,#pvForm,#pvFields,#pvParams,#pvJobs,#pvJobs article{display:grid;gap:13px;min-width:0}
+#pvFields,#pvParams{border:none;margin:0;padding:0}
+.pv-settings .ws-row{display:flex;align-items:end;flex-wrap:wrap;gap:9px}
+.pv-settings label{display:grid;flex:1;gap:5px;font-size:13px;font-weight:550}
+.pv-settings .pv-enabled{display:flex;gap:6px}
+.pv-settings :is(input:not([type=checkbox]),select,textarea){width:100%;font:inherit;font-weight:400;box-sizing:border-box;padding:10px;border:1px solid #7d91c74d;border-radius:9px;background:var(--bg-input,#fff);color:inherit}
+.pv-settings .pf-team-help{margin:0}
+.pv-settings button{font-size:13px}
+#pvFeedback,#pvMsg,#pvJobStatus{margin:0;white-space:pre-line;color:var(--text-main,#325287);font-size:13px;overflow-wrap:anywhere}
+#pvFields:disabled,#pvParams:disabled{opacity:.7}
+#pvDuration{width:94px}
+#pvPane input:not([type=checkbox]){max-width:100%;padding:9px;border-radius:8px;border:1px solid #7097ef55;background:var(--bg-input,#fff);color:inherit}
+#pvPlayer{width:100%;max-height:48vh;border-radius:12px;background:#101823}
+#pvPane img{width:116px;max-height:110px;object-fit:contain}
+#pvJobs article{padding:14px;gap:7px;background:#5288ff09;border:1px solid #7794cc42;border-radius:10px;overflow-wrap:anywhere}
+#pvJobs p{margin:0;line-height:1.6}
+#pvJobs a{color:#2866d0}
+#pvPane .ws-card{min-width:0}

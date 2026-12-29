@@ -7,7 +7,11 @@ import { promisify } from 'node:util';
 import zlib from 'node:zlib';
 import { openStore } from './lib/store.mjs';
 import { token,digest,equal,hashPassword,verifyPassword,seal,unseal,checkUpstreamUrl,imageInfo } from './lib/security.mjs';
-import { generateCompatibleImage,optimizeCompatiblePrompt,writeCompatiblePrompt,planCompatiblePrompt,checkCompatibleService,checkCompatibleTextService } from './lib/provider.mjs';
+import {createVideoRoutes} from './lib/video.mjs';
+import {workspaceRequest} from './lib/workspace.mjs';
+import {createCatalog,parseVariants} from './lib/catalog.mjs';
+import { reviewMessages,parseReview,roles as studioRoles } from './lib/studio.mjs';
+import { completeText,generateCompatibleImage,optimizeCompatiblePrompt,writeCompatiblePrompt,planCompatiblePrompt,checkCompatibleService,checkCompatibleTextService } from './lib/provider.mjs';
 import { configuredImageModels,configuredTextModels,validModelName } from './lib/models.mjs';
 import { textConfigured,textServiceConfig,updatedTextSettings } from './lib/text-service.mjs';
 import { optimizationContext,optimizationResult } from './lib/prompt-optimizer.mjs';
@@ -19,6 +23,7 @@ import { assertCreativeInputs } from './lib/creative-goals.mjs';
 import { submitSuiteTasks } from './lib/suite-tasks.mjs';
 import { createResultStorage } from './lib/result-storage.mjs';
 import {nodeHistory,failureKind} from './lib/node-routing.mjs';
+import {uploadStore,listAssets,nodeReport,planDispatch,comparison} from './lib/operations.mjs';
 import {taskHistory} from './lib/task-history.mjs';
 import {listPlans,readPlan,savePlan,deletePlan} from './lib/saved-plans.mjs';
 import {outputOptions} from './lib/output-options.mjs';
@@ -43,7 +48,7 @@ async function staticFile(filename){
 }
 // Unexpected errors go to the error log in full; credentials that may appear in a message are masked.
 const logError=(label,error)=>console.error('['+new Date().toISOString()+'] [PixelRoom] '+label+'\n'+String(error?.stack||error).replace(/Bearer\s+[^\s"']+/gi,'Bearer [hidden]').slice(0,4000));
-async function body(req){try{return JSON.parse((await bytes(req,128*1024)).toString('utf8'));}catch(e){if(e.status)throw e;fail(400,'请求内容无效');}}
+async function body(req,max=128*1024){try{return JSON.parse((await bytes(req,max)).toString('utf8'));}catch(e){if(e.status)throw e;fail(400,'请求内容无效');}}
 
 export function createApplication(options={}){
   const origin=options.origin??process.env.PUBLIC_ORIGIN??'';const secure=options.secure??process.env.COOKIE_SECURE==='1';const setupToken=options.setupToken??process.env.SETUP_TOKEN??'';
@@ -68,6 +73,23 @@ export function createApplication(options={}){
   }
   const publicConfig=()=>{const c=config(),nodes=availableImageNodes(c);return {teamName:c.team_name,configured:!!(nodes.length&&c.model),baseUrl:c.base_url,hasKey:!!c.api_key,model:c.model,imageModels:allImageModels(c),imageNodes:imageNodeViews(c),textModel:c.text_model,textTimeout:c.text_timeout||120,textConfigured:textConfigured(c),editEnabled:nodes.some(n=>n.edit_enabled)};};
   const saveText=c=>db.prepare('UPDATE settings SET text_base_url=?,text_model=?,text_timeout=?,text_api_key=?,text_models=? WHERE id=1').run(c.base,c.model,c.timeout,c.secret,c.models);
+  async function readVisionImages(selected){
+    let bytes=0;
+    const assets=selected.map(entry=>{
+      const asset=db.prepare('SELECT * FROM assets WHERE id=? AND archived=0').get(entry.id);
+      if(!asset)fail(400,'分析图片不可用，请重新上传或选择参考图');
+      bytes+=asset.bytes;
+      return {asset,entry};
+    });
+    if(bytes>MAX_WRITING_BYTES)fail(413,'分析图片合计不能超过 24 MB，请压缩图片或减少分析数量');
+    const images=[];bytes=0;
+    for(const {asset,entry} of assets){
+      const data=await results.read(asset);bytes+=data.length;
+      if(bytes>MAX_WRITING_BYTES)fail(413,'分析图片合计超过 24 MB，请减少数量或压缩后重试');
+      images.push({...imageInfo(data),...entry,data});
+    }
+    return images;
+  }
   async function optimizeText(c,prompt,context={}){
     const service=textServiceConfig(c,key);
     try{return optimizationResult(await (options.optimize?options.optimize(service,prompt,context):optimizeCompatiblePrompt(service,prompt,undefined,context)),prompt);}
@@ -80,6 +102,7 @@ export function createApplication(options={}){
   function session(req){const raw=(req.headers.cookie||'').split(';').map(v=>v.trim()).find(v=>v.startsWith('pixelroom='))?.slice(10);if(!raw)return null;const row=db.prepare('SELECT s.csrf,s.expires,u.* FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.hash=?').get(digest(raw));return row&&row.expires>Date.now()&&!row.disabled&&!row.deleted_at?row:null;}
   function setSession(res,user,secureCookie){const value=token(),csrf=token();db.prepare('DELETE FROM sessions WHERE expires<?').run(Date.now());db.prepare('INSERT INTO sessions VALUES(?,?,?,?)').run(digest(value),user.id,csrf,Date.now()+7*86400000);res.setHeader('Set-Cookie','pixelroom='+value+'; HttpOnly; SameSite=Strict; Path=/; Max-Age=604800'+(secureCookie?'; Secure':''));return csrf;}
   async function saveAsset(data,name,owner,kind){if(data.length>20*1024*1024)fail(413,'图片过大');const info=imageInfo(data),id=randomUUID();const file=path.join(directory,'assets',id+'.'+info.ext);await writeFile(file,data,{flag:'wx',mode:0o600});try{db.prepare('INSERT INTO assets(id,name,mime,ext,width,height,bytes,owner_id,kind,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)').run(id,text(name,160)||'未命名图片',info.mime,info.ext,info.width,info.height,data.length,owner,kind,now());}catch(e){await unlink(file).catch(()=>{});throw e;}return db.prepare('SELECT * FROM assets WHERE id=?').get(id);}
+  const upload=uploadStore(db,directory,saveAsset);
   async function run(task,controller){let secret='';try{
     const c=config(),node=imageNodes(c).find(n=>n.id===(task.node_id||'primary'));
     if(!node?.api_key||!node.base_url)throw Object.assign(new Error('任务指定的图片节点未配置，请联系管理员'),{definitive:true});
@@ -91,10 +114,31 @@ export function createApplication(options={}){
     if(controller.signal.aborted)return;
     const asset=results.save(data,'生成结果 · '+task.prompt.slice(0,30),task.owner_id);
     db.prepare("UPDATE tasks SET status='completed',result_ids=?,finished_at=?,error='' WHERE id=? AND status='running'").run(JSON.stringify([asset.id]),now(),task.id);
-  }catch(e){if(!controller.signal.aborted){const state=e.definitive?'failed':'uncertain';let message=String(e.message||'生成失败');if(secret)message=message.split(secret).join('[已隐藏]');db.prepare('UPDATE tasks SET status=?,error=?,error_kind=?,finished_at=? WHERE id=? AND status=\'running\'').run(state,message.slice(0,700),failureKind(e),now(),task.id);}}
+  }catch(e){if(!controller.signal.aborted){const state=e.definitive?'failed':'uncertain';let message=String(e.message||'生成失败');if(secret)message=message.split(secret).join('[已隐藏]');if(Number.isInteger(e.upstreamStatus)&&e.upstreamStatus>=100&&e.upstreamStatus<=599&&!/HTTP\s*\d{3}\b/i.test(message))message='上游 HTTP '+e.upstreamStatus+'：'+message;db.prepare('UPDATE tasks SET status=?,error=?,error_kind=?,finished_at=? WHERE id=? AND status=\'running\'').run(state,message.slice(0,700),failureKind(e),now(),task.id);}}
   finally{active.delete(task.id);if(!stopped)pump();}}
-  function pump(){if(stopped)return;while(active.size<concurrency){const next=db.prepare("SELECT * FROM tasks WHERE status='waiting' ORDER BY created_at LIMIT 1").get();if(!next)break;db.prepare("UPDATE tasks SET status='running',started_at=? WHERE id=? AND status='waiting'").run(now(),next.id);const controller=new AbortController();active.set(next.id,controller);void run(next,controller);}}
-  const server=http.createServer(async(req,res)=>{
+  let wake;
+  function pump(){
+    clearTimeout(wake);
+    if(stopped||active.size>=concurrency)return;
+    const waiting=db.prepare("SELECT * FROM tasks WHERE status='waiting' ORDER BY created_at,rowid LIMIT 100").all();
+    let delay=Infinity;
+    const c=config(),historyCache=new Map();
+    for(const next of waiting){
+      if(active.size>=concurrency)break;
+      const {node,wait}=planDispatch(db,c,next,options.randomNodeIndex,historyCache);
+      if(wait){delay=Math.min(delay,wait);continue;}
+      if(node)Object.assign(next,{node_id:node.id,node_name:node.name,node_base_url:node.base_url});
+      const changed=db.prepare("UPDATE tasks SET status='running',started_at=?,node_id=?,node_name=?,node_base_url=? WHERE id=? AND status='waiting'")
+        .run(now(),next.node_id,next.node_name,next.node_base_url,next.id);
+      if(!changed.changes)continue;
+      const controller=new AbortController();active.set(next.id,controller);void run(next,controller);
+    }
+    if(Number.isFinite(delay))wake=setTimeout(pump,delay).unref();
+  }
+  const handleVideo=createVideoRoutes({db,key,results,body,send,auditRate,request:options.videoRequest});
+  const catalog=createCatalog(db);
+  const server=options.server??http.createServer();
+  server.on('request',async(req,res)=>{
     res.setHeader('X-Content-Type-Options','nosniff');res.setHeader('Referrer-Policy','same-origin');res.setHeader('X-Frame-Options','DENY');res.setHeader('Cache-Control','no-store');
     res.setHeader('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'");
     try{
@@ -125,9 +169,16 @@ export function createApplication(options={}){
       if(p.startsWith('/api/')||p.startsWith('/media/')){
         if(!u)fail(401,'请先登录');if(['POST','PATCH','DELETE'].includes(method)&&!equal(req.headers['x-csrf-token']||'',u.csrf))fail(403,'会话校验失败，请刷新页面');
       }
+      if(p.startsWith('/api/video/'))return await handleVideo({req,res,p,method,u,url});
+      if(p==='/api/catalog'&&method==='GET')return send(res,200,{profiles:catalog.list()});
+      if(p==='/api/catalog'&&method==='POST'){
+        auditRate('catalog:'+u.id,40);
+        return send(res,200,catalog.save(u,await body(req)));
+      }
       if(p==='/api/auth/logout'&&method==='POST'){const value=(req.headers.cookie||'').split(';').map(v=>v.trim()).find(v=>v.startsWith('pixelroom='))?.slice(10);if(value)db.prepare('DELETE FROM sessions WHERE hash=?').run(digest(value));res.setHeader('Set-Cookie','pixelroom=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0'+(secureCookie?'; Secure':''));return send(res,200,{ok:true});}
-      if(p==='/api/assets'&&method==='GET'){const q='%'+text(url.searchParams.get('q'),100)+'%';return send(res,200,{assets:db.prepare('SELECT a.*,u.name AS owner_name FROM assets a JOIN users u ON u.id=a.owner_id WHERE a.archived=0 AND a.name LIKE ? ORDER BY a.created_at DESC LIMIT 300').all(q).map(results.view)});}
-      if(p==='/api/assets'&&method==='POST'){const data=await bytes(req,12*1024*1024);let name;try{name=decodeURIComponent(req.headers['x-file-name']||'图片');}catch{fail(400,'文件名无效');}return send(res,201,{asset:await saveAsset(data,name,u.id,'upload')});}
+      if(p==='/api/assets'&&method==='GET')return send(res,200,listAssets(db,url.searchParams,results.view));
+      if(p==='/api/node-report'&&method==='GET')return send(res,200,{rows:nodeReport(db,config(),Number(url.searchParams.get('days')||7)),active:active.size,waiting:db.prepare("SELECT count(*) n FROM tasks WHERE status='waiting'").get().n});
+      if(p==='/api/assets'&&method==='POST'){const data=await bytes(req,12*1024*1024);let name;try{name=decodeURIComponent(req.headers['x-file-name']||'图片');}catch{fail(400,'文件名无效');}const saved=await upload(data,name,u.id);return send(res,saved.reused?200:201,{...saved,asset:results.view(saved.asset)});}
       if(/^\/media\/[\w-]+$/.test(p)&&method==='GET'){const a=db.prepare('SELECT * FROM assets WHERE id=?').get(p.split('/')[2]);if(!a)fail(404,'素材不存在');const data=await results.read(a),info=resultInfo(data);res.setHeader('Content-Type',info.mime);if(info.ext==='svg')res.setHeader('Content-Security-Policy',"sandbox; default-src 'none'; style-src 'unsafe-inline'");if(url.searchParams.has('download'))res.setHeader('Content-Disposition',"attachment; filename*=UTF-8''"+encodeURIComponent(a.name+'.'+info.ext));res.end(data);return;}
       if(/^\/api\/tasks\/[\w-]+$/.test(p)&&method==='GET'){
         const task=db.prepare('SELECT t.*,u.name AS owner_name FROM tasks t JOIN users u ON u.id=t.owner_id WHERE t.id=?').get(p.split('/')[3]);if(!task)fail(404,'任务不存在');return send(res,200,{task:taskView(task,true)});
@@ -142,6 +193,64 @@ export function createApplication(options={}){
         auditRate('optimize:'+u.id,15);
         return send(res,200,{prompt:await optimizeText(c,prompt,context),context,referenceImagesAnalyzed:false});
       }
+      if(p==='/api/workspace/assist'&&method==='POST'){
+        const c=config();if(!textConfigured(c))fail(409,'请先配置文字模型');
+        const action=workspaceRequest(await body(req));
+        auditRate('optimize:'+u.id,15);
+        const messages=action.messages(await readVisionImages(action.selected));
+        const service=textServiceConfig(c,key);
+        try{
+          const answer=await (options.assist?options.assist(service,messages):completeText(service,messages));
+          if(typeof answer!=='string'||!answer.trim()||answer.length>8000)fail(502,'请让模型精简回答至 8000 字以内');
+          return send(res,200,action.variantCount?{variants:parseVariants(answer,action.variantCount)}:{answer:answer.trim()});
+        }catch(e){
+          let message=String(e.message||'文字模型未返回内容');
+          if(service.apiKey)message=message.split(service.apiKey).join('[已隐藏]');
+          fail(502,'智能助手：'+message.slice(0,500));
+        }
+      }
+      if(p==='/api/studio/review'&&method==='POST'){
+        const c=config();if(!textConfigured(c))fail(409,'请先配置支持图片理解的文字模型');
+        const b=await body(req),kind=b.kind;
+        if(!['dna','layout','style','qc','compare'].includes(kind))fail(400,'请选择分析类型');
+        let selected,brief,scope;
+        if(kind==='compare'){
+          ({selected,brief,scope}=comparison(db,u.id,b.taskIds));
+        }else if(kind==='qc'){
+          if(typeof b.taskId!=='string')fail(400,'请选择已完成的任务');
+          const t=db.prepare("SELECT * FROM tasks WHERE id=? AND status='completed'").get(b.taskId);
+          if(!t)fail(404,'没有找到已完成的任务');
+          const ids=JSON.parse(t.reference_ids),resultId=JSON.parse(t.result_ids)[0];
+          if(!resultId)fail(400,'任务缺少生成结果');
+          // Reserve the last slot for the actual output, and keep the target of a batch job.
+          selected=ids.map((id,i)=>({id,label:'任务参考图 '+(i+1)}));
+          if(ids.length>11)selected=[...selected.slice(0,10),selected.at(-1)];
+          scope=ids.length>11?'仅比较前 10 张及最后一张参考图与结果。':ids.length?'比较本次任务的 '+ids.length+' 张参考图与结果。':'本次没有参考图，仅核对提示词。';
+          selected.push({id:resultId,label:'生成结果（待质检）'});
+          brief={要求:t.sent_prompt||t.prompt,范围:scope};
+        }else{
+          if(!Array.isArray(b.images)||!b.images.length||b.images.length>12)fail(400,'请选择 1–12 张分析素材');
+          selected=b.images.map(entry=>{
+            if(!entry||typeof entry.id!=='string'||!['product','detail','layout'].includes(entry.role))fail(400,'请核对图片角色');
+            return {id:entry.id,label:entry.role==='layout'&&kind==='style'?'风格参考（非商品）':studioRoles[entry.role][0]};
+          });
+          if(!b.images.some(e=>['product','detail'].includes(e.role)))fail(400,'请先指定商品实拍或商品细节');
+          if((kind!=='dna')!==b.images.some(e=>e.role==='layout'))fail(400,'请核对广告版式参考图');
+          scope='分析 '+selected.length+' 张选定素材，图号按本次分析顺序。';
+          brief={补充要求:text(b.prompt,8000),已确认的项目要求:text(b.notes,2000),平台:targetPlatform(b.targetPlatform).label,画面语言:outputLanguage(b.outputLanguage)?.label||'遵循原文'};
+        }
+        auditRate('optimize:'+u.id,15);
+        const images=await readVisionImages(selected);
+        const service=textServiceConfig(c,key),messages=reviewMessages(kind,images,brief);
+        try{
+          const raw=await (options.review?options.review(service,messages):completeText(service,messages));
+          return send(res,200,{...parseReview(raw,kind),scope,kind,analyzedImageCount:images.length});
+        }catch(e){
+          let message=String(e.message||'模型未返回分析');
+          if(service.apiKey)message=message.split(service.apiKey).join('[已隐藏]');
+          fail(502,'视觉分析失败：'+message.slice(0,500));
+        }
+      }
       if(p==='/api/prompt-write'&&method==='POST'){
         const c=config();if(!textConfigured(c))fail(409,'请由管理员配置支持图片理解的文字模型');const b=await body(req);
         if(b.format!==undefined&&b.format!=='plan')fail(400,'帮写输出格式无效');
@@ -150,10 +259,7 @@ export function createApplication(options={}){
         const prompt=text(b.prompt,8000),context=optimizationContext(b.context,c.model);
         assertCreativeInputs(context);
         if(b.context?.imageModel&&!allImageModels(c).includes(context.imageModel))fail(400,'所选生图模型尚未配置，请刷新模型列表');
-        const selected=writingReferences(b.references,context),references=[];let totalBytes=0;
-        const assets=selected.map(ref=>{const asset=db.prepare('SELECT * FROM assets WHERE id=? AND archived=0').get(ref.id);if(!asset)fail(400,'分析图片不可用，请重新上传或选择参考图');totalBytes+=asset.bytes;return {...asset,role:ref.role};});
-        if(totalBytes>MAX_WRITING_BYTES)fail(413,'分析图片合计不能超过 24 MB，请压缩图片或减少分析数量');
-        let loadedBytes=0;for(const asset of assets){const data=await results.read(asset);loadedBytes+=data.length;if(loadedBytes>MAX_WRITING_BYTES)fail(413,'分析图片合计超过 24 MB，请减少数量或压缩后重试');const info=imageInfo(data);references.push({...info,role:asset.role,data});}
+        const references=await readVisionImages(writingReferences(b.references,context));
         auditRate('optimize:'+u.id,15);
         const service=textServiceConfig(c,key);let result;
         try{
@@ -187,7 +293,7 @@ export function createApplication(options={}){
         return send(res,200,{changed});
       }
       if(p==='/api/tasks/suite'&&method==='POST'){
-        const result=submitSuiteTasks(db,config(),u.id,await body(req),{auditRate,randomNodeIndex:options.randomNodeIndex});
+        const result=submitSuiteTasks(db,config(),u.id,await body(req,384*1024),{auditRate,randomNodeIndex:options.randomNodeIndex});
         send(res,result.alreadySubmitted?200:201,result);pump();return;
       }
       if(p==='/api/tasks'&&method==='POST'){
@@ -298,7 +404,7 @@ export function createApplication(options={}){
         return send(res,200,{ok:true});
       }
       if(p==='/api/account/password'&&method==='POST'){const b=await body(req);auditRate('password:'+u.id,10);if(!await verifyPassword(b.currentPassword,u.password))fail(400,'当前密码不正确');const hashed=await hashPassword(b.newPassword);db.prepare('UPDATE users SET password=? WHERE id=?').run(hashed,u.id);db.prepare('DELETE FROM sessions WHERE user_id=?').run(u.id);return send(res,200,{csrf:setSession(res,u,secureCookie)});}
-      const files={'/':'pixelforge.html','/preview':'pixelforge.html','/pixelforge.js':'pixelforge.js','/pixelforge.css':'pixelforge.css','/pf-team.js':'pf-team.js','/pf-goals.js':'pf-goals.js','/pf-team.css':'pf-team.css','/pf-actions.js':'pf-actions.js','/favicon.svg':'favicon.svg'};
+      const files={'/':'pixelforge.html','/preview':'pixelforge.html','/pixelforge.js':'pixelforge.js','/pixelforge.css':'pixelforge.css','/pf-team.js':'pf-team.js','/pf-goals.js':'pf-goals.js','/pf-studio.js':'pf-studio.js','/pf-catalog.js':'pf-catalog.js','/pf-workspace.js':'pf-workspace.js','/pf-video.js':'pf-video.js','/pf-workspace.css':'pf-workspace.css','/pf-team.css':'pf-team.css','/pf-actions.js':'pf-actions.js','/favicon.svg':'favicon.svg'};
       if(method==='GET'&&files[p]){const filename=files[p];
         if(filename==='pixelforge.html')res.setHeader('Content-Security-Policy',"default-src 'self'; script-src 'self'; script-src-attr 'none'; style-src 'self' 'unsafe-inline' https://cdnjs.cloudflare.com; font-src 'self' https://cdnjs.cloudflare.com; img-src 'self' blob: data:; connect-src 'self' blob: data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'");res.setHeader('Content-Type',filename.endsWith('.js')?'text/javascript; charset=utf-8':filename.endsWith('.css')?'text/css; charset=utf-8':filename.endsWith('.svg')?'image/svg+xml':'text/html; charset=utf-8');
         // Page files are public and identical for everyone: let the browser keep them and revalidate
@@ -313,7 +419,7 @@ export function createApplication(options={}){
     }catch(e){if(!res.headersSent){const limited=e.code==='LOCAL_RATE_LIMIT';if(limited)res.setHeader('Retry-After',String(e.retryAfterSeconds));send(res,e.status||500,{error:e.status?e.message:'操作失败，请稍后重试',...(limited?{code:e.code,retryAfterSeconds:e.retryAfterSeconds}:{})});}else res.end();if(!e.status)logError(req.method+' '+String(req.url).split('?')[0],e);}
   });
   server.requestTimeout=120000;server.headersTimeout=15000;
-  return {server,store,pump,async close(){stopped=true;for(const c of active.values())c.abort();await new Promise(r=>server.close(r));while(active.size)await new Promise(r=>setTimeout(r,10));results.close();db.close();}};
+  return {server,store,pump,async close(){stopped=true;clearTimeout(wake);for(const c of active.values())c.abort();await new Promise(r=>server.close(r));while(active.size)await new Promise(r=>setTimeout(r,10));results.close();db.close();}};
 }
 
 if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.url)){
@@ -321,9 +427,22 @@ if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.ur
   // in an unknown state, so log it and exit non-zero for the scheduler, systemd or Docker to restart.
   process.on('unhandledRejection',reason=>logError('unhandledRejection',reason));
   process.on('uncaughtException',error=>{logError('uncaughtException',error);process.exit(1);});
-  const app=createApplication();const host=process.env.HOST||'127.0.0.1',port=Number(process.env.PORT)||4187;
-  app.server.listen(port,host,()=>{console.log('PixelForge: http://'+host+':'+port);app.pump();});
-  for(const sig of ['SIGINT','SIGTERM'])process.on(sig,()=>{app.close().then(()=>process.exit(0));});
+  // Bind first: openStore performs recovery and must not touch another instance's active jobs.
+  const host=process.env.HOST||'127.0.0.1',port=Number(process.env.PORT)||4187;
+  const server=http.createServer();
+  function bindError(error){
+    if(error.code!=='EADDRINUSE')throw error;
+    console.error('地址 '+host+':'+port+' 已有服务监听，未打开数据库或启动第二个实例。');
+    process.exitCode=process.argv.includes('--desktop')&&host==='127.0.0.1'&&port===4187?20:1;
+  }
+  server.once('error',bindError);
+  server.listen(port,host,()=>{
+    server.off('error',bindError);
+    const app=createApplication({server});
+    console.log('PixelForge: http://'+host+':'+port);
+    app.pump();
+    for(const sig of ['SIGINT','SIGTERM'])process.on(sig,()=>{app.close().then(()=>process.exit(0));});
+  });
 }
 
 

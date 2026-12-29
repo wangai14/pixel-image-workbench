@@ -22,6 +22,11 @@ test('format tasks persist their options, use capable nodes, and serve original 
    assert.equal(task.sent_prompt,seen.at(-1).t.prompt);assert.equal(task.prompt,'test');if(format==='gif')assert.notEqual(task.sent_prompt,task.prompt);
    const r=await fetch(base+'/media/'+task.result_ids[0]+'?download',{headers:auth});assert.equal(r.headers.get('content-type'),format==='gif'?'image/gif':'image/svg+xml');assert.match(r.headers.get('content-disposition'),new RegExp('\\.'+format));if(format==='svg')assert.match(r.headers.get('content-security-policy'),/sandbox/);else assert.deepEqual(Buffer.from(await r.arrayBuffer()),gif);
   }
+  const node=(await (await fetch(base+'/api/tasks',{headers:auth})).json()).imageNodes.find(n=>n.name==='format');
+  assert.equal((await post('/api/settings/nodes',{id:node.id,gifPaused:true})).status,200);
+  assert.equal((await post('/api/tasks',{...body,requestKey:randomUUID()})).status,409);
+  const svg=await post('/api/tasks',{model:'m',prompt:'test',size:'auto',output_format:'svg',requestKey:randomUUID()});assert.equal(svg.status,201);
+  assert.equal((await post('/api/settings/nodes',{id:node.id,gifPaused:false})).status,200);
   const suite=await post('/api/tasks/suite',{...body,referenceIds:[],prompts:[{name:'a',prompt:'test1'},{name:'b',prompt:'test2'}],requestKey:randomUUID()});assert.equal(suite.status,201);
   assert.deepEqual(await readdir(path.join(dir,'assets')),[]);
  }finally{await app.close();await rm(dir,{recursive:true,force:true});}

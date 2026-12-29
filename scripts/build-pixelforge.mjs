@@ -8,6 +8,7 @@ import { outputLanguages } from '../lib/languages.mjs';
 import { creativeGoals,creativeOptionFields } from '../lib/creative-goals.mjs';
 import { MAX_WRITING_IMAGES } from '../lib/prompt-writer.mjs';
 import { promptPlanSections,suiteShotTypes } from '../lib/prompt-plan.mjs';
+import {roles,skills,goalSkills,studioBlock,matchSkill} from '../lib/studio.mjs';
 import {hookPlanSection} from '../lib/hook-plan.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -16,11 +17,11 @@ let html = original;
 let core = '';
 html = html.replace(/<style>([\s\S]*?)<\/style>/, (_, css) => {
   writeFileSync(path.join(root, 'public/pixelforge.css'), css);
-  return '<link rel="stylesheet" href="/pixelforge.css"><link rel="stylesheet" href="/pf-team.css">';
+  return '<link rel="stylesheet" href="/pixelforge.css"><link rel="stylesheet" href="/pf-team.css"><link rel="stylesheet" href="/pf-workspace.css">';
 });
 html = html.replace(/<script>([\s\S]*?)<\/script>/, (_, source) => {
   core = source;
-  return '<script src="/pixelforge.js"></script><script src="/pf-actions.js"></script><script src="/pf-team.js"></script><script src="/pf-goals.js"></script>';
+  return '<script src="/pixelforge.js"></script><script src="/pf-actions.js"></script><script src="/pf-team.js"></script><script src="/pf-goals.js"></script><script src="/pf-studio.js"></script><script src="/pf-catalog.js"></script><script src="/pf-workspace.js"></script><script src="/pf-video.js"></script>';
 });
 if (!core) throw new Error('Original script not found');
 core='const PF_TARGET_PLATFORMS='+JSON.stringify(targetPlatforms)+';\n'+core;
@@ -276,6 +277,10 @@ html = html.replace('单渠道锁定：选择后只使用当前渠道，不自�
 const handlers=[...original.matchAll(/\s(on(?:click|dblclick|input|change))\s*=\s*(["'])([\s\S]*?)\2/g)].map(m=>m[3]);
 const actions=new Set();
 for(const code of handlers) for(const m of code.matchAll(/(?:^|[;{}])\s*([A-Za-z_$][\w$]*)\(/g)) if(m[1]!=='if')actions.add(m[1]);
+core='const PF_STUDIO='+JSON.stringify({roles,skills,goalSkills})+';\nconst pfStudioBlock='+studioBlock.toString()+';\nconst pfMatchSkill='+matchSkill.toString()+';\n'+core;
+const promptLine='var promptStr = document.getElementById("prompt").value.trim();';
+if(!core.includes(promptLine))throw Error('Missing queue prompt');
+core=core.replace(promptLine,promptLine+'\n        if(promptStr){try{promptStr=pfStudioQueuePrompt(promptStr);}catch(error){showToast(error.message,"warning");return null;}}');
 const convert=s=>s.replace(/(?<![.\w])on(click|dblclick|input|change)\s*=/g,'data-pf-$1=');
 html=convert(html);core=convert(core);
 new Script(core,{filename:'pixelforge.js'});
